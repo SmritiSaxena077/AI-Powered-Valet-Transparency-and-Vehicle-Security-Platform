@@ -1,0 +1,92 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    background-color: #F4F7FB;
+    color: #0F172A;
+    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
+  }
+}
+
+/* Light-mode elevated glassmorphism cards */
+.glass-panel {
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(226, 232, 240, 0.95);
+  box-shadow: 0 4px 24px -4px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+.glass-panel-glow {
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(14, 165, 233, 0.28);
+  box-shadow: 0 12px 32px -8px rgba(14, 165, 233, 0.14), 0 2px 6px rgba(15, 23, 42, 0.04);
+}
+
+.glow-cyan {
+  text-shadow: 0 2px 12px rgba(14, 165, 233, 0.25);
+}
+
+/* Custom modern light scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #F1F5F9;
+}
+::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94A3B8;
+}
+
+/* Light-mode compatibility overrides for inner dashboard sub-pages */
+main .text-white {
+  color: #0F172A;
+}
+main button.text-white,
+main a.text-white,
+main .bg-gradient-to-r .text-white,
+main .bg-gradient-to-r.text-white,
+main .bg-sky-600.text-white,
+main .bg-emerald-600.text-white,
+main .bg-emerald-500.text-white,
+main .bg-cyan-500.text-white,
+main .bg-rose-500.text-white,
+main .bg-rose-600.text-white,
+main .bg-slate-900.text-white {
+  color: #FFFFFF;
+}
+main .text-slate-200,
+main .text-slate-300 {
+  color: #334155;
+}
+main .text-slate-400 {
+  color: #64748B;
+}
+main .bg-slate-900,
+main .bg-slate-900\/40,
+main .bg-slate-900\/60,
+main .bg-slate-900\/80,
+main .bg-slate-950,
+main .bg-\[\#0B0F19\] {
+  background-color: #FFFFFF;
+}
+main .border-slate-800,
+main .border-slate-800\/80,
+main .border-slate-700 {
+  border-color: #E2E8F0;
+}
+main input,
+main select,
+main textarea {
+  color: #0F172A !important;
+  background-color: #FFFFFF !important;
+}
+

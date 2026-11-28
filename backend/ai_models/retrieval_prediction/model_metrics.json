@@ -1,0 +1,28 @@
+{
+  "dataset_size": 2500,
+  "train_size": 2000,
+  "test_size": 500,
+  "baseline_model": {
+    "name": "LinearRegression",
+    "mae": 1.946,
+    "rmse": 2.336,
+    "r2_score": 0.719
+  },
+  "production_model": {
+    "name": "RandomForestRegressor",
+    "mae": 1.112,
+    "rmse": 1.476,
+    "r2_score": 0.888,
+    "improvement_pct_over_baseline": 42.83
+  },
+  "feature_importances": {
+    "hour_of_day": 0.132,
+    "is_weekend": 0.0039,
+    "vehicle_type_code": 0.0421,
+    "slot_distance_meters": 0.2844,
+    "floor_level_code": 0.1218,
+    "active_queue_size": 0.2207,
+    "staff_experience_retrievals": 0.1667,
+    "parking_duration_hours": 0.0284
+  }
+}
