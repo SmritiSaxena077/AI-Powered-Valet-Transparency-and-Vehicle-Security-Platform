@@ -1,6 +1,12 @@
 from typing import Optional, List, Dict, Any
 from datetime import datetime
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, Field
+
+try:
+    import email_validator  # noqa: F401
+    from pydantic import EmailStr
+except ImportError:
+    EmailStr = str  # Fallback to standard string if email-validator package is missing
 
 # ----------------- AUTH & USER SCHEMAS -----------------
 class RegisterRequest(BaseModel):
