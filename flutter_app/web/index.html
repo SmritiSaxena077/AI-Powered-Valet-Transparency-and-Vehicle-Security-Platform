@@ -43,6 +43,19 @@
 
   <title>ai_valet_app</title>
   <link rel="manifest" href="manifest.json">
+
+  <!-- Google Maps JavaScript API for Web (loads dynamically or with optional build environment key) -->
+  <script>
+    (function() {
+      const apiKey = new URLSearchParams(window.location.search).get('maps_key') || '';
+      if (apiKey) {
+        const script = document.createElement('script');
+        script.src = `https://maps.googleapis.com/maps/api/js?key=${apiKey}`;
+        script.async = true;
+        document.head.appendChild(script);
+      }
+    })();
+  </script>
 </head>
 <body>
   <!--

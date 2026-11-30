@@ -1,4 +1,22 @@
-# Python
+# ==============================================================
+# ROOT GITIGNORE — AI VALET PLATFORM
+# ==============================================================
+
+# --------------------------------------------------------------
+# Environment Variables, Secrets & API Keys
+# --------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.cert
+*.jks
+*.keystore
+
+# --------------------------------------------------------------
+# Python & Backend Artifacts
+# --------------------------------------------------------------
 __pycache__/
 *.py[cod]
 *$py.class
@@ -7,8 +25,8 @@ __pycache__/
 env/
 venv/
 ENV/
+.venv/
 build/
-develop-eggs/
 dist/
 downloads/
 eggs/
@@ -23,26 +41,88 @@ wheels/
 .installed.cfg
 *.egg
 .pytest_cache/
+.coverage
+htmlcov/
 
+# Backend Uploaded Images & Inspection Cache
+backend/static/uploads/*
+!backend/static/uploads/.gitkeep
+backend/static/inspections/*
+!backend/static/inspections/.gitkeep
+
+# --------------------------------------------------------------
 # Databases
+# --------------------------------------------------------------
 *.db
+*.sqlite
 *.sqlite3
+*.db-journal
+backend/ai_valet.db
+backend/ai_valet.db-journal
 
-# Node & Frontend
-node_modules/
-frontend/dist/
-frontend/.vite/
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
+# --------------------------------------------------------------
+# Flutter & Dart Artifacts
+# --------------------------------------------------------------
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+flutter_app/build/
+flutter_app/.dart_tool/
+flutter_app/.flutter-plugins
+flutter_app/.flutter-plugins-dependencies
+flutter_app/.packages
+flutter_app/.pub-cache/
+flutter_app/.pub/
+flutter_app/coverage/
 
-# Environment & Secrets
-.env
-.env.local
-*.pem
+# Android & Gradle Build Artifacts (inside Flutter)
+.gradle/
+flutter_app/android/.gradle/
+flutter_app/android/local.properties
+flutter_app/android/app/debug
+flutter_app/android/app/profile
+flutter_app/android/app/release
+flutter_app/android/captures/
+flutter_app/android/**/GeneratedPluginRegistrant.java
 
-# IDE & OS
-.vscode/
+# iOS Build Artifacts
+flutter_app/ios/Pods/
+flutter_app/ios/.symlinks/
+flutter_app/ios/Flutter/Flutter.framework
+flutter_app/ios/Flutter/Flutter.podspec
+flutter_app/ios/Flutter/Generated.xcconfig
+flutter_app/ios/Flutter/app.framework
+flutter_app/ios/**/GeneratedPluginRegistrant.h
+flutter_app/ios/**/GeneratedPluginRegistrant.m
+
+# Windows Build Artifacts
+flutter_app/build/windows/
+flutter_app/windows/flutter/ephemeral/
+
+# --------------------------------------------------------------
+# IDE, Editors & OS Files
+# --------------------------------------------------------------
 .idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+*.swp
+*.swo
+*~
 .DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
 Thumbs.db
+desktop.ini
+
+# Archives
+*.zip
+*.tar.gz
+*.rar

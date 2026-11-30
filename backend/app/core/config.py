@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     INSPECTION_DIR: str = os.getenv("INSPECTION_DIR", "static/inspections")
 
     # Geofence & Telemetry
+    GOOGLE_MAPS_API_KEY: str = os.getenv("GOOGLE_MAPS_API_KEY", "")
     GEOFENCE_CENTER_LAT: float = float(os.getenv("GEOFENCE_CENTER_LAT", 37.7749))
     GEOFENCE_CENTER_LNG: float = float(os.getenv("GEOFENCE_CENTER_LNG", -122.4194))
     GEOFENCE_RADIUS_METERS: float = float(os.getenv("GEOFENCE_RADIUS_METERS", 400.0))

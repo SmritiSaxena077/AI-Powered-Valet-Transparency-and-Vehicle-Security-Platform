@@ -1,14 +1,47 @@
-import requests
 import sys
 
-BASE_URL = "http://127.0.0.1:8000"
+def get_client_session():
+    # Try connecting to live server first
+    try:
+        import requests
+        session = requests.Session()
+        res = session.get("http://127.0.0.1:8000/api/health", timeout=1.0)
+        if res.status_code == 200:
+            print(" -> [CONNECTED] Testing against active server on http://127.0.0.1:8000")
+            return session, "http://127.0.0.1:8000"
+    except Exception:
+        pass
+
+    # Fallback to direct FastAPI TestClient
+    print(" -> [EMBEDDED MODE] Testing against FastAPI in-memory TestClient")
+    from fastapi.testclient import TestClient
+    from app.main import app
+    client = TestClient(app)
+
+    class TestClientAdapter:
+        def __init__(self, c):
+            self.c = c
+
+        def get(self, url, headers=None, **kwargs):
+            path = url.replace("http://127.0.0.1:8000", "")
+            return self.c.get(path, headers=headers, **kwargs)
+
+        def post(self, url, headers=None, json=None, **kwargs):
+            path = url.replace("http://127.0.0.1:8000", "")
+            return self.c.post(path, headers=headers, json=json, **kwargs)
+
+        def put(self, url, headers=None, json=None, **kwargs):
+            path = url.replace("http://127.0.0.1:8000", "")
+            return self.c.put(path, headers=headers, json=json, **kwargs)
+
+    return TestClientAdapter(client), "http://127.0.0.1:8000"
 
 def test_platform():
     print("=" * 65)
     print("AI-POWERED VALET TRANSPARENCY PLATFORM - AUTOMATED VERIFICATION SUITE")
     print("=" * 65)
 
-    session = requests.Session()
+    session, BASE_URL = get_client_session()
 
     # 1. Health check
     print("\n[TEST 1] Testing Health Endpoint & Active Database Dialect...")
