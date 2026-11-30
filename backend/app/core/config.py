@@ -18,13 +18,28 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 1440))
 
     # Database
-    DB_DIALECT: str = os.getenv("DB_DIALECT", "mysql")
+    DB_DIALECT: str = os.getenv("DB_DIALECT", "sqlite")
+    DATABASE_URL: str = os.getenv("DATABASE_URL", "")
+    SUPABASE_DB_URL: str = os.getenv("SUPABASE_DB_URL", "")
+    SUPABASE_URL: str = os.getenv("SUPABASE_URL", "")
+    SUPABASE_KEY: str = os.getenv("SUPABASE_KEY", "")
     MYSQL_HOST: str = os.getenv("MYSQL_HOST", "localhost")
     MYSQL_PORT: int = int(os.getenv("MYSQL_PORT", 3306))
     MYSQL_USER: str = os.getenv("MYSQL_USER", "root")
     MYSQL_PASSWORD: str = os.getenv("MYSQL_PASSWORD", "password")
     MYSQL_DATABASE: str = os.getenv("MYSQL_DATABASE", "ai_valet_db")
     SQLITE_DB_PATH: str = os.getenv("SQLITE_DB_PATH", "ai_valet.db")
+
+    @property
+    def POSTGRES_URL(self) -> str:
+        url = self.DATABASE_URL or self.SUPABASE_DB_URL
+        if not url:
+            return ""
+        if url.startswith("postgres://"):
+            url = url.replace("postgres://", "postgresql+psycopg2://", 1)
+        elif url.startswith("postgresql://") and not url.startswith("postgresql+"):
+            url = url.replace("postgresql://", "postgresql+psycopg2://", 1)
+        return url
 
     @property
     def MYSQL_URL(self) -> str:

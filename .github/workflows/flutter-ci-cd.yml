@@ -34,7 +34,6 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.29.x'
           channel: 'stable'
           cache: true
 
@@ -71,7 +70,6 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.29.x'
           channel: 'stable'
           cache: true
 
@@ -85,14 +83,14 @@ jobs:
           if [ -n "${{ secrets.GOOGLE_MAPS_API_KEY }}" ]; then
             echo "maps.api.key=${{ secrets.GOOGLE_MAPS_API_KEY }}" >> android/local.properties
           else
-            echo "maps.api.key=DUMMY_KEY_FOR_CI" >> android/local.properties
+            echo "maps.api.key=AIzaSyDEMO_KEY_FOR_CI_BUILD" >> android/local.properties
           fi
 
       - name: Build Android APK
-        run: flutter build apk --release
+        run: flutter build apk --release --no-tree-shake-icons
 
       - name: Build Android App Bundle (AAB)
-        run: flutter build appbundle --release
+        run: flutter build appbundle --release --no-tree-shake-icons
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
@@ -107,12 +105,12 @@ jobs:
           path: flutter_app/build/app/outputs/bundle/release/app-release.aab
 
   # -------------------------------------------------------------
-  # Job 3: Automated GitHub Release (Triggered on Tags like v1.0.0)
+  # Job 3: Automated GitHub Release (Runs on Every Push to Main & Tags)
   # -------------------------------------------------------------
   publish-release:
     name: Publish GitHub Release
     needs: build-android
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: (github.ref == 'refs/heads/main' && github.event_name == 'push') || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
     steps:
@@ -131,25 +129,30 @@ jobs:
           name: app-release-aab
           path: release-artifacts
 
-      - name: Create GitHub Release with APK & AAB
+      - name: Create or Update GitHub Release with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v1.0.{0}', github.run_number) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('Release {0}', github.ref_name) || format('AI Valet App Build #{0}', github.run_number) }}
           files: |
             release-artifacts/app-release.apk
             release-artifacts/app-release.aab
           draft: false
           prerelease: false
           generate_release_notes: true
-          name: Release ${{ github.ref_name }}
           body: |
-            ## AI Valet Platform — Mobile Release ${{ github.ref_name }}
+            ## 🚗 AI Valet Platform — Automated Mobile Release
+            **Commit:** `${{ github.sha }}`
+            **Build Number:** `${{ github.run_number }}`
+            **Trigger:** Automated build on push to `${{ github.ref_name }}`
 
-            ### Included Downloads:
-            - **`app-release.apk`**: Direct installation APK for Android smartphones.
-            - **`app-release.aab`**: Google Play Store upload bundle.
+            ### 📦 Downloadable Android Binaries:
+            * **`app-release.apk`**: Direct installation APK for Android smartphones. Download and install directly on your phone!
+            * **`app-release.aab`**: Google Play Store App Bundle for app store deployment.
 
-            ### Verified Features:
-            - Real-Time Google Maps vehicle trajectory and geofence tracking.
-            - In-vehicle secondary phone GPS tracker beacon mode.
-            - AI Vehicle Damage Detection and QR Valet Tickets.
-            - Connected to FastAPI Backend on Render.
+            ### ✨ Highlights in this Build:
+            * **Redesigned Light Ice-Blue Glassmorphism UI**: Beautiful white and deep navy theme matching the official mockups.
+            * **Live GPS Google Maps Tracking**: Real-time vehicle polyline breadcrumbs, heading rotation, speed telemetry, and 400m geofence ring.
+            * **Secondary Phone Beacon Mode**: Allows using a secondary mobile phone inside the vehicle as an IoT GPS tracker.
+            * **AI Joyride & Perimeter Sentry**: Alerts instantly if the vehicle deviates from authorized zones.
+            * **FastAPI Backend on Render**: Seamless communication with zero hardcoded keys.

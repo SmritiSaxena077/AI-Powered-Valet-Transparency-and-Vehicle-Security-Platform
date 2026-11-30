@@ -45,11 +45,6 @@ jobs:
         run: |
           python -m app.ai_models.retrieval_prediction.model_training
 
-      - name: Start FastAPI Background Service
-        run: |
-          python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 &
-          sleep 4
-
       - name: Run Automated Verification Test Suite
         run: |
           python test_suite.py
@@ -70,7 +65,7 @@ jobs:
         run: |
           if [ -n "$RENDER_DEPLOY_HOOK" ]; then
             echo "Triggering Render deployment webhook..."
-            curl -X POST "$RENDER_DEPLOY_HOOK"
+            curl -s -X POST "$RENDER_DEPLOY_HOOK"
             echo "Deployment triggered successfully!"
           else
             echo "RENDER_DEPLOY_HOOK_URL secret not configured. Skipping automated deploy hook."

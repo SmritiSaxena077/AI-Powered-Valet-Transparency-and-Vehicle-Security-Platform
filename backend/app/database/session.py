@@ -10,12 +10,34 @@ Base = declarative_base()
 
 def get_engine():
     """
-    Intelligent dual-dialect engine:
-    Attempts connection to primary MySQL database first.
-    If MySQL server is offline or unreachable, falls back seamlessly to SQLite.
+    Intelligent multi-dialect database engine:
+    1. Checks for Supabase / PostgreSQL (DATABASE_URL or SUPABASE_DB_URL)
+    2. Checks for MySQL if selected_dialect == "mysql"
+    3. Seamlessly falls back to SQLite if remote databases are offline
     """
     selected_dialect = settings.DB_DIALECT.lower()
-    
+    postgres_url = settings.POSTGRES_URL
+
+    # 1. Supabase / PostgreSQL Connection
+    if selected_dialect in ("postgres", "postgresql", "supabase") or bool(postgres_url):
+        try:
+            logger.info("[DATABASE] Attempting connection to Supabase / PostgreSQL...")
+            pg_engine = create_engine(
+                postgres_url,
+                pool_pre_ping=True,
+                pool_recycle=300,
+            )
+            with pg_engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            logger.info("[DATABASE] Successfully connected to Supabase / PostgreSQL database!")
+            return pg_engine, "postgresql"
+        except Exception as e:
+            logger.warning(
+                f"[DATABASE NOTICE] Supabase/PostgreSQL connection failed ({str(e)}). "
+                f"Falling back to SQLite database ({settings.SQLITE_DB_PATH})."
+            )
+
+    # 2. MySQL Connection
     if selected_dialect == "mysql":
         try:
             logger.info(f"Attempting connection to MySQL: {settings.MYSQL_HOST}:{settings.MYSQL_PORT}/{settings.MYSQL_DATABASE}")

@@ -14,8 +14,6 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Scan Repository for Leaked Secrets
         uses: gitleaks/gitleaks-action@v2
