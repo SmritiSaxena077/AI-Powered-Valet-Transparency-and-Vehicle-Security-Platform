@@ -3,6 +3,12 @@ allprojects {
         google()
         mavenCentral()
     }
+    tasks.matching {
+        it.name.contains("lintVital", ignoreCase = true) ||
+        it.name.contains("lintAnalyze", ignoreCase = true)
+    }.configureEach {
+        enabled = false
+    }
 }
 
 val newBuildDir: Directory =
@@ -17,17 +23,6 @@ subprojects {
 }
 subprojects {
     project.evaluationDependsOn(":app")
-}
-
-subprojects {
-    afterEvaluate {
-        tasks.matching {
-            it.name.contains("lintVital", ignoreCase = true) ||
-            it.name.contains("lintAnalyze", ignoreCase = true)
-        }.configureEach {
-            enabled = false
-        }
-    }
 }
 
 tasks.register<Delete>("clean") {
