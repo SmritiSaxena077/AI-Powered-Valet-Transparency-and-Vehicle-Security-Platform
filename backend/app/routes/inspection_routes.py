@@ -279,3 +279,72 @@ def compare_checkin_checkout_damages(
         "status": comparison_result["status"],
         "comparison_image_url": comparison_result["comparison_image_url"]
     }
+
+
+@router.post("/{ticket_id}/decision")
+def submit_inspection_decision(
+    ticket_id: int,
+    payload: dict,
+    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Customer approves or disputes the entry vehicle inspection (per README workflow)."""
+    from app.models.models import ActivityLog
+    ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Valet ticket not found.")
+    if current_user["role"] == "customer" and ticket.customer_id != int(current_user["sub"]):
+        raise HTTPException(status_code=403, detail="Unauthorized access to this ticket.")
+
+    decision = str(payload.get("decision", "")).lower().strip()
+    if decision not in ["approved", "disputed"]:
+        raise HTTPException(status_code=400, detail="Decision must be 'approved' or 'disputed'.")
+
+    notes = str(payload.get("notes", "")).strip()
+    action = "INSPECTION_APPROVED" if decision == "approved" else "INSPECTION_DISPUTED"
+
+    NotificationService.log_activity(
+        db,
+        action=action,
+        user_id=int(current_user["sub"]),
+        entity_type="valet_ticket",
+        entity_id=ticket.id,
+        details=f"Customer {decision} entry inspection for {ticket.ticket_uuid}. {notes}".strip()
+    )
+
+    return {
+        "ticket_id": ticket.id,
+        "ticket_uuid": ticket.ticket_uuid,
+        "decision": decision,
+        "notes": notes,
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }
+
+
+@router.get("/{ticket_id}/decision")
+def get_inspection_decision(
+    ticket_id: int,
+    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Get latest customer inspection approval/dispute status for a ticket."""
+    from app.models.models import ActivityLog
+    log = (
+        db.query(ActivityLog)
+        .filter(
+            ActivityLog.entity_type == "valet_ticket",
+            ActivityLog.entity_id == ticket_id,
+            ActivityLog.action.in_(["INSPECTION_APPROVED", "INSPECTION_DISPUTED"])
+        )
+        .order_by(ActivityLog.created_at.desc())
+        .first()
+    )
+    if not log:
+        return {"ticket_id": ticket_id, "decision": "pending", "notes": "", "updated_at": None}
+    decision = "approved" if log.action == "INSPECTION_APPROVED" else "disputed"
+    return {
+        "ticket_id": ticket_id,
+        "decision": decision,
+        "notes": log.details,
+        "updated_at": log.created_at.isoformat() if log.created_at else None
+    }
