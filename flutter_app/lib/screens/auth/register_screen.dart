@@ -45,7 +45,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
             password: _passCtrl.text,
             role: _role,
           );
-      if (mounted) Navigator.pop(context);
+      if (mounted) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
     }
@@ -210,13 +212,26 @@ class _RegisterScreenState extends State<RegisterScreen> {
                                 ),
                               ),
                               child: loading
-                                  ? const SizedBox(
-                                      height: 20,
-                                      width: 20,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: Colors.white,
-                                      ),
+                                  ? const Row(
+                                      mainAxisAlignment: MainAxisAlignment.center,
+                                      children: [
+                                        SizedBox(
+                                          height: 18,
+                                          width: 18,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                        SizedBox(width: 10),
+                                        Text(
+                                          'Creating Account...',
+                                          style: TextStyle(
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ],
                                     )
                                   : const Text(
                                       'Create Account',
@@ -226,6 +241,14 @@ class _RegisterScreenState extends State<RegisterScreen> {
                                       ),
                                     ),
                             ),
+                            if (loading) ...[
+                              const SizedBox(height: 10),
+                              const Text(
+                                'If the cloud server was asleep, first request may take ~45s.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
+                              ),
+                            ],
                           ],
                         ),
                       ),

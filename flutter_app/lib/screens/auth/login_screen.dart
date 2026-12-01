@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../../core/api_config.dart';
 import '../../core/app_theme.dart';
 import '../../providers/auth_provider.dart';
+import '../../services/api_service.dart';
 import '../tracking/vehicle_gps_tracker_screen.dart';
 import 'register_screen.dart';
 
@@ -18,6 +19,7 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
   final _passCtrl = TextEditingController();
   bool _obscure = true;
   String? _error;
+  bool? _serverOnline; // null = waking/checking, true = ready, false = unreachable
   late AnimationController _animCtrl;
   late Animation<double> _fadeAnim;
 
@@ -29,6 +31,13 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
       duration: const Duration(milliseconds: 700),
     )..forward();
     _fadeAnim = CurvedAnimation(parent: _animCtrl, curve: Curves.easeOut);
+    _wakeServer();
+  }
+
+  Future<void> _wakeServer() async {
+    if (mounted) setState(() => _serverOnline = null);
+    final ok = await ApiService.warmUpBackend();
+    if (mounted) setState(() => _serverOnline = ok);
   }
 
   @override
@@ -51,6 +60,9 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
 
     try {
       await context.read<AuthProvider>().login(email, pass);
+      if (mounted) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
     }
@@ -79,28 +91,30 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: AppTheme.softBlueWash,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: AppTheme.iceBlue),
-                ),
-                child: const Text(
-                  'Cloud Deployment (Render):\n'
-                  'https://<your-render-app>.onrender.com/api\n\n'
-                  'Local Development:\n'
-                  '• Emulator: http://10.0.2.2:8000/api\n'
-                  '• Physical Phone on Wi-Fi: http://<PC-IP>:8000/api',
-                  style: TextStyle(fontSize: 12, color: AppTheme.slateNavy, height: 1.4),
-                ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  ActionChip(
+                    label: const Text('Render Cloud', style: TextStyle(fontSize: 11)),
+                    onPressed: () => ctrl.text = ApiConfig.renderCloudUrl,
+                  ),
+                  ActionChip(
+                    label: const Text('Android Emulator', style: TextStyle(fontSize: 11)),
+                    onPressed: () => ctrl.text = ApiConfig.emulatorUrl,
+                  ),
+                  ActionChip(
+                    label: const Text('Localhost', style: TextStyle(fontSize: 11)),
+                    onPressed: () => ctrl.text = ApiConfig.localhostUrl,
+                  ),
+                ],
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
               TextField(
                 controller: ctrl,
                 decoration: const InputDecoration(
                   labelText: 'Backend API URL',
-                  hintText: 'https://ai-valet-backend.onrender.com/api',
+                  hintText: ApiConfig.renderCloudUrl,
                   prefixIcon: Icon(Icons.link, size: 20),
                 ),
               ),
@@ -122,6 +136,7 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
               await ApiConfig.setCustomUrl('');
               await ApiConfig.setGoogleMapsKey('');
               if (ctx.mounted) Navigator.pop(ctx);
+              _wakeServer();
             },
             child: const Text('Reset Default', style: TextStyle(color: AppTheme.textMuted)),
           ),
@@ -135,6 +150,7 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
               await ApiConfig.setCustomUrl(ctrl.text);
               await ApiConfig.setGoogleMapsKey(mapsCtrl.text);
               if (ctx.mounted) Navigator.pop(ctx);
+              _wakeServer();
             },
             child: const Text('Save Settings'),
           ),
@@ -226,7 +242,67 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                           ),
                         ],
                       ),
-                      const SizedBox(height: 28),
+                      const SizedBox(height: 14),
+
+                      // Live Server Status Pill
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                            decoration: BoxDecoration(
+                              color: _serverOnline == true
+                                  ? const Color(0xFFECFDF5)
+                                  : _serverOnline == false
+                                      ? AppTheme.softRedWash
+                                      : AppTheme.softBlueWash,
+                              borderRadius: BorderRadius.circular(20),
+                              border: Border.all(
+                                color: _serverOnline == true
+                                    ? AppTheme.emeraldGreen.withValues(alpha: 0.4)
+                                    : _serverOnline == false
+                                        ? AppTheme.alertCoral.withValues(alpha: 0.3)
+                                        : AppTheme.skyBlue.withValues(alpha: 0.4),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  _serverOnline == true
+                                      ? Icons.cloud_done_rounded
+                                      : _serverOnline == false
+                                          ? Icons.cloud_off_rounded
+                                          : Icons.cloud_sync_rounded,
+                                  size: 14,
+                                  color: _serverOnline == true
+                                      ? AppTheme.emeraldGreen
+                                      : _serverOnline == false
+                                          ? AppTheme.alertCoral
+                                          : AppTheme.electricBlue,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  _serverOnline == true
+                                      ? 'Cloud Server Online'
+                                      : _serverOnline == false
+                                          ? 'Server Unreachable (Tap ⚙️)'
+                                          : 'Waking up cloud server...',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: _serverOnline == true
+                                        ? AppTheme.emeraldGreen
+                                        : _serverOnline == false
+                                            ? AppTheme.alertCoral
+                                            : AppTheme.electricBlue,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
 
                       // Sign In Card
                       Container(
@@ -328,13 +404,26 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                                 shadowColor: AppTheme.darkNavy.withOpacity(0.2),
                               ),
                               child: loading
-                                  ? const SizedBox(
-                                      height: 20,
-                                      width: 20,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: Colors.white,
-                                      ),
+                                  ? const Row(
+                                      mainAxisAlignment: MainAxisAlignment.center,
+                                      children: [
+                                        SizedBox(
+                                          height: 18,
+                                          width: 18,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                        SizedBox(width: 10),
+                                        Text(
+                                          'Connecting...',
+                                          style: TextStyle(
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ],
                                     )
                                   : const Text(
                                       'Sign In',
@@ -344,6 +433,14 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                                       ),
                                     ),
                             ),
+                            if (loading && _serverOnline != true) ...[
+                              const SizedBox(height: 10),
+                              const Text(
+                                'Waking up cloud server — first connection may take ~45 seconds.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
+                              ),
+                            ],
                             const SizedBox(height: 14),
 
                             Row(

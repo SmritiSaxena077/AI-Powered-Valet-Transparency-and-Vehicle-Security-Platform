@@ -36,20 +36,24 @@ class AuthUser {
 class AuthProvider extends ChangeNotifier {
   static const _tokenKey = 'valet_token';
   static const _userKey = 'valet_user';
+  static const _onboardingKey = 'valet_onboarding_done';
 
   AuthUser? _user;
   String? _token;
   bool _isLoading = false;
   bool _initialized = false;
+  bool _onboardingComplete = false;
 
   AuthUser? get user => _user;
   String? get token => _token;
   bool get isLoading => _isLoading;
   bool get isAuthenticated => _token != null && _user != null;
   bool get initialized => _initialized;
+  bool get onboardingComplete => _onboardingComplete;
 
   Future<void> loadSession() async {
     final prefs = await SharedPreferences.getInstance();
+    _onboardingComplete = prefs.getBool(_onboardingKey) ?? false;
     final savedToken = prefs.getString(_tokenKey);
     final savedUser = prefs.getString(_userKey);
     if (savedToken != null && savedUser != null) {
@@ -59,6 +63,13 @@ class AuthProvider extends ChangeNotifier {
     }
     _initialized = true;
     notifyListeners();
+  }
+
+  Future<void> completeOnboarding() async {
+    _onboardingComplete = true;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_onboardingKey, true);
   }
 
   Future<void> login(String email, String password) async {

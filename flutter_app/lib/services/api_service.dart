@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import '../core/api_config.dart';
@@ -14,9 +15,24 @@ class ApiException implements Exception {
 
 class ApiService {
   static String? _token;
+  // Render Free Tier cold-start takes ~45-60s after inactivity.
+  static const Duration _requestTimeout = Duration(seconds: 75);
 
   static void setToken(String? token) {
     _token = token;
+  }
+
+  /// Non-blocking health check to wake up Render Free Tier container early.
+  static Future<bool> warmUpBackend() async {
+    try {
+      final uri = Uri.parse('${ApiConfig.baseUrl}/health');
+      final res = await http
+          .get(uri, headers: _headers(jsonBody: false))
+          .timeout(_requestTimeout);
+      return res.statusCode >= 200 && res.statusCode < 300;
+    } catch (_) {
+      return false;
+    }
   }
 
   static Map<String, String> _headers({bool jsonBody = true}) {
@@ -54,36 +70,45 @@ class ApiService {
     throw ApiException(errMsg, response.statusCode);
   }
 
+  static Future<dynamic> _execute(Future<http.Response> Function() fn) async {
+    try {
+      final res = await fn().timeout(_requestTimeout);
+      return _handleResponse(res);
+    } on TimeoutException {
+      throw ApiException(
+        'Cloud server took too long to wake up (${ApiConfig.baseUrl}). '
+        'Please wait a few seconds and try again.',
+      );
+    } on http.ClientException catch (e) {
+      throw ApiException('Network error: ${e.message}');
+    }
+  }
+
   static Future<dynamic> get(String path) async {
     final uri = Uri.parse('${ApiConfig.baseUrl}$path');
-    final res = await http
-        .get(uri, headers: _headers(jsonBody: false))
-        .timeout(const Duration(seconds: 20));
-    return _handleResponse(res);
+    return _execute(() => http.get(uri, headers: _headers(jsonBody: false)));
   }
 
   static Future<dynamic> post(String path, {Map<String, dynamic>? body}) async {
     final uri = Uri.parse('${ApiConfig.baseUrl}$path');
-    final res = await http
-        .post(
-          uri,
-          headers: _headers(),
-          body: body != null ? jsonEncode(body) : null,
-        )
-        .timeout(const Duration(seconds: 20));
-    return _handleResponse(res);
+    return _execute(
+      () => http.post(
+        uri,
+        headers: _headers(),
+        body: body != null ? jsonEncode(body) : null,
+      ),
+    );
   }
 
   static Future<dynamic> put(String path, {Map<String, dynamic>? body}) async {
     final uri = Uri.parse('${ApiConfig.baseUrl}$path');
-    final res = await http
-        .put(
-          uri,
-          headers: _headers(),
-          body: body != null ? jsonEncode(body) : null,
-        )
-        .timeout(const Duration(seconds: 20));
-    return _handleResponse(res);
+    return _execute(
+      () => http.put(
+        uri,
+        headers: _headers(),
+        body: body != null ? jsonEncode(body) : null,
+      ),
+    );
   }
 
   // ---- Auth ----

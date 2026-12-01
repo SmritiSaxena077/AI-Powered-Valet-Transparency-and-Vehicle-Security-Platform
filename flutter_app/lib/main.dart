@@ -3,14 +3,18 @@ import 'package:provider/provider.dart';
 import 'core/api_config.dart';
 import 'core/app_theme.dart';
 import 'providers/auth_provider.dart';
+import 'screens/auth/login_screen.dart';
 import 'screens/onboarding/welcome_onboarding_screen.dart';
 import 'screens/customer/customer_home_screen.dart';
 import 'screens/staff/staff_home_screen.dart';
 import 'screens/admin/admin_home_screen.dart';
+import 'services/api_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await ApiConfig.load();
+  // Wake up Render free-tier server immediately in background on app launch
+  ApiService.warmUpBackend();
   runApp(
     ChangeNotifierProvider(
       create: (_) => AuthProvider()..loadSession(),
@@ -48,7 +52,10 @@ class _RootGate extends StatelessWidget {
       );
     }
     if (!auth.isAuthenticated) {
-      return const WelcomeOnboardingScreen();
+      if (!auth.onboardingComplete) {
+        return const WelcomeOnboardingScreen();
+      }
+      return const LoginScreen();
     }
     switch (auth.user!.role) {
       case 'admin':

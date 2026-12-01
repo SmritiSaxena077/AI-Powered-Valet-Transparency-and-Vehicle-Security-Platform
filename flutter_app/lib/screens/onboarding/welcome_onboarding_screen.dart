@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import '../../core/app_theme.dart';
+import '../../providers/auth_provider.dart';
 import '../auth/login_screen.dart';
 
 class WelcomeOnboardingScreen extends StatefulWidget {
@@ -43,14 +45,19 @@ class _WelcomeOnboardingScreenState extends State<WelcomeOnboardingScreen>
   }
 
   void _finishOnboarding() {
-    Navigator.pushReplacement(
-      context,
-      PageRouteBuilder(
-        pageBuilder: (_, __, ___) => const LoginScreen(),
-        transitionsBuilder: (_, a, __, c) => FadeTransition(opacity: a, child: c),
-        transitionDuration: const Duration(milliseconds: 400),
-      ),
-    );
+    final auth = context.read<AuthProvider>();
+    if (Navigator.of(context).canPop()) {
+      Navigator.pushReplacement(
+        context,
+        PageRouteBuilder(
+          pageBuilder: (_, __, ___) => const LoginScreen(),
+          transitionsBuilder: (_, a, __, c) => FadeTransition(opacity: a, child: c),
+          transitionDuration: const Duration(milliseconds: 400),
+        ),
+      );
+    } else {
+      auth.completeOnboarding();
+    }
   }
 
   @override

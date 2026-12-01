@@ -5,20 +5,23 @@ class ApiConfig {
   static const String _prefKey = 'custom_api_base_url';
   static const String _prefMapsKey = 'custom_google_maps_key';
 
+  static const String renderCloudUrl =
+      'https://ai-powered-valet-transparency-and.onrender.com/api';
+  static const String emulatorUrl = 'http://10.0.2.2:8000/api';
+  static const String localhostUrl = 'http://127.0.0.1:8000/api';
+
   static String get defaultBaseUrl {
-    if (kReleaseMode) {
-      return 'https://ai-powered-valet-transparency-and.onrender.com/api';
+    // Use Render Cloud URL by default for mobile devices (both debug & release)
+    // so physical devices work out-of-the-box without hitting unreachable 10.0.2.2.
+    if (kIsWeb && !kReleaseMode) {
+      return localhostUrl;
     }
-    if (kIsWeb) return 'http://127.0.0.1:8000/api';
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      // Android emulator maps 10.0.2.2 to host localhost
-      return 'http://10.0.2.2:8000/api';
-    }
-    return 'https://ai-powered-valet-transparency-and.onrender.com/api';
+    return renderCloudUrl;
   }
 
   static String baseUrl = defaultBaseUrl;
-  static const String _defaultGoogleMapsKey = String.fromEnvironment('GOOGLE_MAPS_API_KEY', defaultValue: '');
+  static const String _defaultGoogleMapsKey =
+      String.fromEnvironment('GOOGLE_MAPS_API_KEY', defaultValue: '');
   static String googleMapsApiKey = _defaultGoogleMapsKey;
 
   static Future<void> load() async {
