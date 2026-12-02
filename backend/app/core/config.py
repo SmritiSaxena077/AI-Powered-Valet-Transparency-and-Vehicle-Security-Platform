@@ -65,6 +65,8 @@ class Settings(BaseSettings):
 
     @property
     def SQLITE_URL(self) -> str:
+        if os.path.isabs(self.SQLITE_DB_PATH):
+            return f"sqlite:///{self.SQLITE_DB_PATH}"
         return f"sqlite:///./{self.SQLITE_DB_PATH}"
 
     # Storage paths
