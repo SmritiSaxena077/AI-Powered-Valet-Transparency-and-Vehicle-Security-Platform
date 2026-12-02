@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import 'core/api_config.dart';
 import 'core/app_theme.dart';
 import 'providers/auth_provider.dart';
+import 'providers/theme_provider.dart';
 import 'screens/auth/login_screen.dart';
 import 'screens/onboarding/welcome_onboarding_screen.dart';
 import 'screens/staff/staff_home_screen.dart';
@@ -12,11 +13,16 @@ import 'services/api_service.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await ApiConfig.load();
+  final themeProvider = ThemeProvider();
+  await themeProvider.load();
   // Wake up Render free-tier server immediately in background on app launch
   ApiService.warmUpBackend();
   runApp(
-    ChangeNotifierProvider(
-      create: (_) => AuthProvider()..loadSession(),
+    MultiProvider(
+      providers: [
+        ChangeNotifierProvider(create: (_) => AuthProvider()..loadSession()),
+        ChangeNotifierProvider.value(value: themeProvider),
+      ],
       child: const AiValetApp(),
     ),
   );
@@ -27,10 +33,13 @@ class AiValetApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final themeMode = context.watch<ThemeProvider>().themeMode;
     return MaterialApp(
-      title: 'AI Valet Management',
+      title: 'AI Valet Pro',
       debugShowCheckedModeBanner: false,
-      theme: AppTheme.navyTheme,
+      theme: AppTheme.lightTheme,
+      darkTheme: AppTheme.navyTheme,
+      themeMode: themeMode,
       home: const _RootGate(),
     );
   }
@@ -44,7 +53,6 @@ class _RootGate extends StatelessWidget {
     final auth = context.watch<AuthProvider>();
     if (!auth.initialized) {
       return const Scaffold(
-        backgroundColor: AppTheme.bgCanvas,
         body: Center(
           child: CircularProgressIndicator(color: AppTheme.skyBlue),
         ),

@@ -77,6 +77,32 @@ class Settings(BaseSettings):
     GEOFENCE_CENTER_LNG: float = float(os.getenv("GEOFENCE_CENTER_LNG", -122.4194))
     GEOFENCE_RADIUS_METERS: float = float(os.getenv("GEOFENCE_RADIUS_METERS", 400.0))
     SPEED_LIMIT_KMH: float = float(os.getenv("SPEED_LIMIT_KMH", 35.0))
+    PARKED_DRIFT_THRESHOLD_METERS: float = float(os.getenv("PARKED_DRIFT_THRESHOLD_METERS", 35.0))
+    MAX_EXCURSION_METERS: float = float(os.getenv("MAX_EXCURSION_METERS", 800.0))
+    GPS_DISCONNECT_TIMEOUT_SECONDS: int = int(os.getenv("GPS_DISCONNECT_TIMEOUT_SECONDS", 180))
+    GPS_MAX_ACCEPTABLE_ACCURACY_METERS: float = float(os.getenv("GPS_MAX_ACCEPTABLE_ACCURACY_METERS", 40.0))
+
+    # Governance, Localization & Billing
+    SUPER_ADMIN_EMAIL: str = os.getenv("SUPER_ADMIN_EMAIL", "admin@valetai.com")
+    COMPANY_NAME: str = os.getenv("COMPANY_NAME", "AI Valet Pro")
+    VALET_SUPPORT_PHONE: str = os.getenv("VALET_SUPPORT_PHONE", "+91 98765 00000")
+    FACILITY_TZ_OFFSET_MINUTES: int = int(os.getenv("FACILITY_TZ_OFFSET_MINUTES", 330))
+    VALET_BASE_FEE_INR: float = float(os.getenv("VALET_BASE_FEE_INR", 100.0))
+    VALET_TAX_RATE_PCT: float = float(os.getenv("VALET_TAX_RATE_PCT", 18.0))
+
+    # OTP Verification
+    OTP_EXPIRY_MINUTES: int = int(os.getenv("OTP_EXPIRY_MINUTES", 10))
+    OTP_MAX_ATTEMPTS: int = int(os.getenv("OTP_MAX_ATTEMPTS", 5))
+
+    # Payment Gateways (optional; verified via signature/webhook)
+    RAZORPAY_KEY_ID: str = os.getenv("RAZORPAY_KEY_ID", "")
+    RAZORPAY_KEY_SECRET: str = os.getenv("RAZORPAY_KEY_SECRET", "")
+    RAZORPAY_WEBHOOK_SECRET: str = os.getenv("RAZORPAY_WEBHOOK_SECRET", "")
+    STRIPE_SECRET_KEY: str = os.getenv("STRIPE_SECRET_KEY", "")
+    STRIPE_WEBHOOK_SECRET: str = os.getenv("STRIPE_WEBHOOK_SECRET", "")
+
+    # Supabase Storage
+    SUPABASE_STORAGE_BUCKET: str = os.getenv("SUPABASE_STORAGE_BUCKET", "vehicle-photos")
 
     # Public Digital Ticket & Messaging (SMS / WhatsApp)
     PUBLIC_BASE_URL: str = os.getenv("PUBLIC_BASE_URL", "https://ai-powered-valet-transparency-and.onrender.com")
@@ -87,7 +113,7 @@ class Settings(BaseSettings):
     TWILIO_WHATSAPP_FROM: str = os.getenv("TWILIO_WHATSAPP_FROM", "")
     TICKET_MESSAGE_TEMPLATE: str = os.getenv(
         "TICKET_MESSAGE_TEMPLATE",
-        "AI Valet Digital Ticket for {plate} ({brand_model}). Slot: {slot}. Pickup PIN: {pin}. Open your live ticket & request your car anytime: {ticket_url}"
+        "AI Valet Pro Ticket for {plate} ({brand_model}). Slot: {slot}. Open your live digital ticket & track/request your car anytime: {ticket_url}"
     )
 
     CORS_ORIGINS: List[str] = [

@@ -1,10 +1,11 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/api_config.dart';
 import '../../core/app_theme.dart';
 import '../../providers/auth_provider.dart';
 import '../../services/api_service.dart';
-import '../tracking/vehicle_gps_tracker_screen.dart';
+import '../../widgets/settings_sheet.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -154,9 +155,9 @@ class _LoginScreenState extends State<LoginScreen> {
 
     return Scaffold(
       body: Container(
-        decoration: const BoxDecoration(
-          gradient: AppTheme.pageBackgroundGradient,
-        ),
+        decoration: AppTheme.isDark(context)
+            ? const BoxDecoration(gradient: AppTheme.pageBackgroundGradient)
+            : BoxDecoration(color: Theme.of(context).scaffoldBackgroundColor),
         child: SafeArea(
           child: Center(
             child: SingleChildScrollView(
@@ -220,13 +221,23 @@ class _LoginScreenState extends State<LoginScreen> {
                         ),
                         const SizedBox(width: 8),
                         IconButton(
+                          tooltip: 'Theme & Settings',
+                          style: IconButton.styleFrom(
+                            backgroundColor: AppTheme.cardBg(context),
+                            side: BorderSide(color: AppTheme.borderCol(context)),
+                          ),
+                          onPressed: () => showAppSettingsSheet(context),
+                          icon: Icon(Icons.palette_outlined, color: AppTheme.secondaryText(context)),
+                        ),
+                        const SizedBox(width: 4),
+                        IconButton(
                           tooltip: 'Configure Backend URL',
                           style: IconButton.styleFrom(
-                            backgroundColor: AppTheme.surfaceCard,
-                            side: const BorderSide(color: AppTheme.borderNavy),
+                            backgroundColor: AppTheme.cardBg(context),
+                            side: BorderSide(color: AppTheme.borderCol(context)),
                           ),
                           onPressed: _showServerConfigDialog,
-                          icon: const Icon(Icons.settings_outlined, color: AppTheme.textSecondary),
+                          icon: Icon(Icons.settings_outlined, color: AppTheme.secondaryText(context)),
                         ),
                       ],
                     ),
@@ -398,72 +409,58 @@ class _LoginScreenState extends State<LoginScreen> {
                     ),
                     const SizedBox(height: 18),
 
-                    // Role-Based Demo Access (Staff & Management only — zero customer login)
-                    Card(
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Column(
-                          children: [
-                            const Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(Icons.flash_on_rounded, size: 16, color: AppTheme.amberWarning),
-                                SizedBox(width: 6),
-                                Text(
-                                  'Quick Role Access',
-                                  style: TextStyle(
-                                    color: AppTheme.textSecondary,
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
+                    // Quick Demo Buttons strictly in debug/development mode only
+                    if (kDebugMode) ...[
+                      Card(
+                        child: Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Column(
+                            children: [
+                              const Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(Icons.flash_on_rounded, size: 16, color: AppTheme.amberWarning),
+                                  SizedBox(width: 6),
+                                  Text(
+                                    'Debug Quick Role Access',
+                                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                                   ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 12),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: _RoleLoginButton(
-                                    label: 'Valet Staff',
-                                    subtitle: 'Check-In & Pickups',
-                                    icon: Icons.directions_car_rounded,
-                                    color: AppTheme.skyBlue,
-                                    onTap: loading ? null : () => _submit('staff@valetai.com', 'staff123'),
+                                ],
+                              ),
+                              const SizedBox(height: 12),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: _RoleLoginButton(
+                                      label: 'Valet Staff',
+                                      subtitle: 'Debug Staff Login',
+                                      icon: Icons.directions_car_rounded,
+                                      color: AppTheme.skyBlue,
+                                      onTap: loading ? null : () => _submit('staff@valetai.com', 'staff123'),
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: _RoleLoginButton(
-                                    label: 'Management',
-                                    subtitle: 'Reports & Control',
-                                    icon: Icons.admin_panel_settings_rounded,
-                                    color: AppTheme.emeraldGreen,
-                                    onTap: loading ? null : () => _submit('admin@valetai.com', 'admin123'),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: _RoleLoginButton(
+                                      label: 'Management',
+                                      subtitle: 'Debug Admin Login',
+                                      icon: Icons.admin_panel_settings_rounded,
+                                      color: AppTheme.emeraldGreen,
+                                      onTap: loading ? null : () => _submit('admin@valetai.com', 'admin123'),
+                                    ),
                                   ),
-                                ),
-                              ],
-                            ),
-                          ],
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                    const SizedBox(height: 14),
-
-                    OutlinedButton.icon(
-                      onPressed: () {
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(builder: (_) => const VehicleGpsTrackerScreen()),
-                        );
-                      },
-                      icon: const Icon(Icons.satellite_alt_rounded, size: 18),
-                      label: const Text('Vehicle GPS Beacon Mode'),
-                    ),
-                    const SizedBox(height: 10),
-                    const Text(
-                      'Customers do not require login — they receive a web ticket via SMS/WhatsApp.',
+                    ],
+                    const SizedBox(height: 12),
+                    Text(
+                      'Authorized Staff & Management sign in here. Vehicle GPS Beacon requires active staff authentication. Customers receive web tickets via SMS/WhatsApp.',
                       textAlign: TextAlign.center,
-                      style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
+                      style: TextStyle(fontSize: 11, color: AppTheme.mutedCol(context)),
                     ),
                   ],
                 ),

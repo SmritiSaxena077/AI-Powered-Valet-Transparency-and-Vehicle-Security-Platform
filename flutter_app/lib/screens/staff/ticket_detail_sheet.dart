@@ -1,10 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../core/api_config.dart';
 import '../../core/app_theme.dart';
+import '../../providers/auth_provider.dart';
 import '../../services/api_service.dart';
+import '../../widgets/vehicle_3d_viewer.dart';
 import '../tracking/live_map_screen.dart';
 
 String _serverOrigin() {
@@ -21,31 +25,32 @@ Future<void> _launchExternalUri(BuildContext context, String rawUrl) async {
   try {
     final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
     if (!launched && context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not open: $rawUrl')),
-      );
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not open: $rawUrl')));
     }
   } catch (e) {
     if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Unable to launch link: $e')),
-      );
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Unable to launch link: $e')));
     }
   }
 }
 
 Future<bool> showHandoverVerificationDialog(
   BuildContext context, {
-  int? requestId,
   required int ticketId,
   required String plate,
   required String customerName,
   String? slotNumber,
 }) async {
-  String method = 'pin';
-  final codeCtrl = TextEditingController();
+  final otpCtrl = TextEditingController();
   final notesCtrl = TextEditingController();
-  bool submitting = false;
+  final fallbackReasonCtrl = TextEditingController();
+  final isAdmin = context.read<AuthProvider>().isAdmin;
+
+  bool otpSent = false;
+  bool sendingOtp = false;
+  bool verifying = false;
+  bool showFallback = false;
+  String? infoMsg;
   String? errorMsg;
 
   final result = await showDialog<bool>(
@@ -53,10 +58,10 @@ Future<bool> showHandoverVerificationDialog(
     barrierDismissible: false,
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setModalState) => AlertDialog(
-        backgroundColor: AppTheme.surfaceCard,
+        backgroundColor: AppTheme.cardBg(ctx),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
-          side: const BorderSide(color: AppTheme.borderNavy),
+          side: BorderSide(color: AppTheme.borderCol(ctx)),
         ),
         title: Row(
           children: [
@@ -64,7 +69,7 @@ Future<bool> showHandoverVerificationDialog(
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                'Verify & Hand Over • $plate',
+                'OTP Handover • $plate',
                 style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
               ),
             ),
@@ -76,104 +81,158 @@ Future<bool> showHandoverVerificationDialog(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'Customer: $customerName${slotNumber != null ? '\nSlot $slotNumber will be released automatically.' : ''}',
-                style: const TextStyle(fontSize: 12.5, color: AppTheme.textSecondary),
+                'Customer: $customerName${slotNumber != null ? '\nSlot $slotNumber releases upon verified OTP handover.' : ''}',
+                style: TextStyle(fontSize: 12.5, color: AppTheme.secondaryText(ctx)),
               ),
-              const SizedBox(height: 14),
-              DropdownButtonFormField<String>(
-                initialValue: method,
-                decoration: const InputDecoration(labelText: 'Verification Method'),
-                dropdownColor: AppTheme.surfaceElevated,
-                items: const [
-                  DropdownMenuItem(value: 'pin', child: Text('4-Digit Ticket PIN')),
-                  DropdownMenuItem(value: 'phone_last4', child: Text('Customer Phone Last 4 Digits')),
-                  DropdownMenuItem(value: 'qr', child: Text('Ticket ID / QR Code')),
-                ],
-                onChanged: (v) => setModalState(() => method = v ?? 'pin'),
+              const SizedBox(height: 12),
+              ElevatedButton.icon(
+                onPressed: sendingOtp
+                    ? null
+                    : () async {
+                        setModalState(() {
+                          sendingOtp = true;
+                          errorMsg = null;
+                          infoMsg = null;
+                        });
+                        try {
+                          final res = await ApiService.initiateHandoverOtp(ticketId);
+                          setModalState(() {
+                            sendingOtp = false;
+                            otpSent = true;
+                            infoMsg = (res['message'] ?? 'OTP initiated.').toString();
+                          });
+                        } catch (e) {
+                          setModalState(() {
+                            sendingOtp = false;
+                            errorMsg = e.toString();
+                          });
+                        }
+                      },
+                icon: sendingOtp
+                    ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                    : const Icon(Icons.sms_outlined, size: 18),
+                label: Text(otpSent ? 'Resend Handover OTP' : '1. Initiate Handover (Send OTP)'),
               ),
+              if (infoMsg != null) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: AppTheme.skyBlue.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(infoMsg!, style: const TextStyle(fontSize: 12)),
+                ),
+              ],
               const SizedBox(height: 12),
               TextField(
-                controller: codeCtrl,
-                decoration: InputDecoration(
-                  labelText: method == 'pin'
-                      ? 'Enter 4-Digit Ticket PIN'
-                      : method == 'phone_last4'
-                          ? 'Last 4 Digits of Mobile'
-                          : 'Ticket ID (e.g. TKT-...)',
-                  prefixIcon: const Icon(Icons.pin_outlined, size: 20),
+                controller: otpCtrl,
+                keyboardType: TextInputType.number,
+                maxLength: 6,
+                decoration: const InputDecoration(
+                  labelText: '2. Enter Customer 6-Digit OTP *',
+                  hintText: 'Ask customer for SMS OTP',
+                  counterText: '',
                 ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 10),
               TextField(
                 controller: notesCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Handover Notes (Optional)',
-                  prefixIcon: Icon(Icons.notes_outlined, size: 20),
-                ),
+                decoration: const InputDecoration(labelText: 'Handover Notes (Optional)'),
               ),
+              if (isAdmin) ...[
+                const SizedBox(height: 8),
+                TextButton(
+                  onPressed: () => setModalState(() => showFallback = !showFallback),
+                  child: Text(showFallback ? 'Hide Management Fallback' : 'SMS Failed? Management Fallback Override'),
+                ),
+                if (showFallback) ...[
+                  TextField(
+                    controller: fallbackReasonCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Audited Override Reason *',
+                      hintText: 'e.g. Verified physical ID after SMS failure',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  ElevatedButton(
+                    style: ElevatedButton.styleFrom(backgroundColor: AppTheme.amberWarning),
+                    onPressed: verifying
+                        ? null
+                        : () async {
+                            if (fallbackReasonCtrl.text.trim().length < 5) {
+                              setModalState(() => errorMsg = 'Enter a detailed reason (min 5 chars).');
+                              return;
+                            }
+                            setModalState(() {
+                              verifying = true;
+                              errorMsg = null;
+                            });
+                            try {
+                              await ApiService.managementFallbackHandover(
+                                ticketId: ticketId,
+                                reason: fallbackReasonCtrl.text.trim(),
+                                notes: notesCtrl.text.trim(),
+                              );
+                              if (ctx.mounted) Navigator.pop(ctx, true);
+                            } catch (e) {
+                              setModalState(() {
+                                verifying = false;
+                                errorMsg = e.toString();
+                              });
+                            }
+                          },
+                    child: const Text('Approve Audited Fallback Handover'),
+                  ),
+                ],
+              ],
               if (errorMsg != null) ...[
                 const SizedBox(height: 10),
-                Text(errorMsg!, style: const TextStyle(color: AppTheme.alertCoral, fontSize: 12)),
+                Text(errorMsg!, style: const TextStyle(fontSize: 12, color: AppTheme.alertCoral)),
               ],
             ],
           ),
         ),
         actions: [
-          TextButton(
-            onPressed: submitting ? null : () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: AppTheme.textMuted)),
-          ),
+          TextButton(onPressed: verifying ? null : () => Navigator.pop(ctx, false), child: const Text('Cancel')),
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: AppTheme.emeraldGreen),
-            onPressed: submitting
+            onPressed: verifying
                 ? null
                 : () async {
-                    if (codeCtrl.text.trim().isEmpty) {
-                      setModalState(() => errorMsg = 'Please enter verification code.');
+                    if (otpCtrl.text.trim().length < 4) {
+                      setModalState(() => errorMsg = 'Enter the customer OTP to verify handover.');
                       return;
                     }
                     setModalState(() {
-                      submitting = true;
+                      verifying = true;
                       errorMsg = null;
                     });
                     try {
-                      if (requestId != null) {
-                        await ApiService.completeHandover(
-                          requestId: requestId,
-                          method: method,
-                          code: codeCtrl.text.trim(),
-                          notes: notesCtrl.text.trim(),
-                        );
-                      } else {
-                        await ApiService.completeDirectHandover(
-                          ticketId: ticketId,
-                          method: method,
-                          code: codeCtrl.text.trim(),
-                          notes: notesCtrl.text.trim(),
-                        );
-                      }
+                      await ApiService.verifyOtpHandover(
+                        ticketId: ticketId,
+                        otpCode: otpCtrl.text.trim(),
+                        notes: notesCtrl.text.trim(),
+                      );
                       if (ctx.mounted) Navigator.pop(ctx, true);
                     } catch (e) {
                       setModalState(() {
-                        submitting = false;
+                        verifying = false;
                         errorMsg = e.toString();
                       });
                     }
                   },
-            child: submitting
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                  )
-                : const Text('Confirm Handover'),
+            child: verifying
+                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                : const Text('Verify OTP & Hand Over'),
           ),
         ],
       ),
     ),
   );
-  codeCtrl.dispose();
+  otpCtrl.dispose();
   notesCtrl.dispose();
+  fallbackReasonCtrl.dispose();
   return result == true;
 }
 
@@ -184,33 +243,69 @@ Future<void> showTicketDetailSheet(
 }) async {
   final ticketId = ticket['id'] as int;
   final ticketUuid = (ticket['ticket_uuid'] ?? '').toString();
-  final pin = (ticket['pin_code'] ?? '----').toString();
+  final token = (ticket['public_access_token'] ?? ticketUuid).toString();
   final status = (ticket['status'] ?? 'parked').toString();
   final vehicle = (ticket['vehicle'] as Map<String, dynamic>?) ?? {};
   final slot = (ticket['parking_slot'] as Map<String, dynamic>?) ?? {};
-  final images = (ticket['images'] as List<dynamic>?) ?? [];
   final plate = (vehicle['license_plate'] ?? 'Vehicle').toString();
-  final brandModel = '${vehicle['make'] ?? ''} ${vehicle['model'] ?? ''}'.trim();
-  final color = (vehicle['color'] ?? '').toString();
+  final brand = (vehicle['make'] ?? '').toString();
+  final model = (vehicle['model'] ?? '').toString();
+  final brandModel = '$brand $model'.trim();
+  final color = (vehicle['color'] ?? 'Blue').toString();
+  final vType = (vehicle['vehicle_type'] ?? 'Sedan').toString();
   final custName = (ticket['customer_name'] ?? 'Walk-in Customer').toString();
   final custPhone = (ticket['customer_phone'] ?? '').toString();
-  final publicUrl = '${_serverOrigin()}/ticket/$ticketUuid';
+  final publicUrl = '${_serverOrigin()}/ticket/$token';
+  final receiptUrl = '${_serverOrigin()}/receipt/$token';
 
   await showModalBottomSheet(
     context: context,
     isScrollControlled: true,
-    backgroundColor: AppTheme.surfaceCard,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-    ),
+    backgroundColor: AppTheme.cardBg(context),
+    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
     builder: (ctx) {
       bool sending = false;
+      bool capturingAfter = false;
+      bool showComparison = false;
       String? deliveryBanner;
       String? launchSmsUri;
       String? launchWaUrl;
+      Map<String, dynamic>? inspectionData;
+      Map<String, dynamic>? paymentData;
+      bool initialized = false;
+
+      Future<void> loadExtras(StateSetter setSheetState) async {
+        try {
+          final res = await Future.wait([
+            ApiService.getInspectionReport(ticketId),
+            ApiService.getTicketPayment(ticketId),
+          ]);
+          if (ctx.mounted) {
+            setSheetState(() {
+              inspectionData = res[0];
+              paymentData = res[1];
+            });
+          }
+        } catch (_) {}
+      }
 
       return StatefulBuilder(
         builder: (ctx, setSheetState) {
+          if (!initialized) {
+            initialized = true;
+            loadExtras(setSheetState);
+          }
+
+          final beforePhotos = (inspectionData?['before_parking_photos'] as List<dynamic>?) ??
+              ((ticket['images'] as List<dynamic>?) ?? [])
+                  .where((i) => i['phase'] != 'after_handover' && i['phase'] != 'check_out')
+                  .toList();
+          final afterPhotos = (inspectionData?['after_handover_photos'] as List<dynamic>?) ??
+              ((ticket['images'] as List<dynamic>?) ?? [])
+                  .where((i) => i['phase'] == 'after_handover' || i['phase'] == 'check_out')
+                  .toList();
+          final pairs = (inspectionData?['side_by_side_comparison'] as List<dynamic>?) ?? [];
+
           Future<void> sendVia(String channel) async {
             setSheetState(() {
               sending = true;
@@ -237,115 +332,174 @@ Future<void> showTicketDetailSheet(
             }
           }
 
+          Future<void> captureAfterHandoverPhoto(String angle) async {
+            final picker = ImagePicker();
+            final XFile? pic = await picker.pickImage(source: ImageSource.camera, imageQuality: 85, maxWidth: 1600);
+            if (pic == null) return;
+            setSheetState(() => capturingAfter = true);
+            try {
+              await ApiService.uploadInspectionPhoto(
+                ticketId: ticketId,
+                filePath: pic.path,
+                angle: angle,
+                phase: 'after_handover',
+              );
+              await loadExtras(setSheetState);
+              onUpdated?.call();
+            } catch (e) {
+              if (ctx.mounted) {
+                ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text('Photo upload error: $e')));
+              }
+            } finally {
+              if (ctx.mounted) setSheetState(() => capturingAfter = false);
+            }
+          }
+
+          Future<void> openDeskPaymentDialog() async {
+            String method = 'upi_terminal';
+            final refCtrl = TextEditingController();
+            String? payErr;
+            final ok = await showDialog<bool>(
+              context: ctx,
+              builder: (dCtx) => StatefulBuilder(
+                builder: (dCtx, setPayState) => AlertDialog(
+                  backgroundColor: AppTheme.cardBg(dCtx),
+                  title: const Text('Record Verified Settlement'),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      DropdownButtonFormField<String>(
+                        initialValue: method,
+                        items: const [
+                          DropdownMenuItem(value: 'upi_terminal', child: Text('UPI Terminal (Ref ID Required)')),
+                          DropdownMenuItem(value: 'card_pos', child: Text('Card POS Machine (Ref ID Required)')),
+                          DropdownMenuItem(value: 'cash_desk', child: Text('Cash at Valet Desk')),
+                        ],
+                        onChanged: (v) => setPayState(() => method = v ?? 'upi_terminal'),
+                      ),
+                      const SizedBox(height: 10),
+                      if (method != 'cash_desk')
+                        TextField(
+                          controller: refCtrl,
+                          decoration: const InputDecoration(labelText: 'POS / UPI Transaction Ref *'),
+                        ),
+                      if (payErr != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Text(payErr!, style: const TextStyle(color: AppTheme.alertCoral, fontSize: 12)),
+                        ),
+                    ],
+                  ),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(dCtx, false), child: const Text('Cancel')),
+                    ElevatedButton(
+                      onPressed: () async {
+                        try {
+                          await ApiService.recordDeskSettlement(
+                            ticketId: ticketId,
+                            paymentMethod: method,
+                            referenceId: refCtrl.text.trim(),
+                          );
+                          if (dCtx.mounted) Navigator.pop(dCtx, true);
+                        } catch (e) {
+                          setPayState(() => payErr = e.toString());
+                        }
+                      },
+                      child: const Text('Confirm Settlement'),
+                    ),
+                  ],
+                ),
+              ),
+            );
+            refCtrl.dispose();
+            if (ok == true) {
+              await loadExtras(setSheetState);
+              onUpdated?.call();
+            }
+          }
+
           return DraggableScrollableSheet(
             expand: false,
-            initialChildSize: 0.86,
-            maxChildSize: 0.95,
+            initialChildSize: 0.88,
+            maxChildSize: 0.96,
             minChildSize: 0.5,
             builder: (_, scrollCtrl) => ListView(
               controller: scrollCtrl,
-              padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
+              padding: const EdgeInsets.fromLTRB(18, 14, 18, 28),
               children: [
                 Center(
                   child: Container(
-                    width: 42,
+                    width: 44,
                     height: 4,
-                    decoration: BoxDecoration(
-                      color: AppTheme.borderNavy,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
+                    decoration: BoxDecoration(color: AppTheme.borderCol(ctx), borderRadius: BorderRadius.circular(4)),
                   ),
                 ),
                 const SizedBox(height: 14),
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          plate,
-                          style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w900),
-                        ),
-                        Text(
-                          '$brandModel • $color',
-                          style: const TextStyle(fontSize: 13, color: AppTheme.textMuted),
-                        ),
-                      ],
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(plate, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w900)),
+                          Text(
+                            '$brandModel • $color • $custName',
+                            style: TextStyle(fontSize: 13, color: AppTheme.secondaryText(ctx)),
+                          ),
+                        ],
+                      ),
                     ),
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                       decoration: BoxDecoration(
                         color: AppTheme.statusColor(status).withValues(alpha: 0.16),
                         borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: AppTheme.statusColor(status).withValues(alpha: 0.45),
-                        ),
                       ),
                       child: Text(
                         AppTheme.statusLabel(status),
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w800,
-                          color: AppTheme.statusColor(status),
-                        ),
+                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: AppTheme.statusColor(status)),
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(height: 14),
 
-                // QR + PIN + Slot Card
+                // Interactive 3D Car Visualization (Module 8)
+                Vehicle3DViewer(
+                  brand: brand,
+                  model: model,
+                  colorName: color,
+                  vehicleType: vType,
+                  licensePlate: plate,
+                ),
+                const SizedBox(height: 14),
+
+                // Ticket QR + Metadata Card
                 Container(
                   padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
-                    color: AppTheme.darkNavy,
+                    color: AppTheme.elevatedBg(ctx).withValues(alpha: 0.45),
                     borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: AppTheme.borderNavy),
+                    border: Border.all(color: AppTheme.borderCol(ctx)),
                   ),
                   child: Row(
                     children: [
                       Container(
                         padding: const EdgeInsets.all(6),
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: QrImageView(
-                          data: publicUrl,
-                          version: QrVersions.auto,
-                          size: 86,
-                        ),
+                        decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(10)),
+                        child: QrImageView(data: publicUrl, size: 78, backgroundColor: Colors.white),
                       ),
-                      const SizedBox(width: 14),
+                      const SizedBox(width: 12),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              ticketUuid,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w800,
-                                color: AppTheme.skyBlue,
-                                fontSize: 13,
-                              ),
-                            ),
+                            Text('Ticket: $ticketUuid', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
                             const SizedBox(height: 4),
-                            Text('Customer: $custName', style: const TextStyle(fontSize: 12.5)),
-                            Text('Mobile: $custPhone', style: const TextStyle(fontSize: 12, color: AppTheme.textMuted)),
-                            const SizedBox(height: 6),
-                            Text(
-                              'Zone ${slot['section'] ?? '-'} • ${slot['floor_level'] ?? '-'} • Slot ${slot['slot_number'] ?? '-'}',
-                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                            ),
-                            Text(
-                              'Handover PIN: $pin',
-                              style: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w900,
-                                color: AppTheme.emeraldGreen,
-                              ),
-                            ),
+                            Text('Zone ${slot['section'] ?? '—'} • ${slot['floor_level'] ?? '—'} • Slot ${slot['slot_number'] ?? 'Pending'}',
+                                style: const TextStyle(fontSize: 12)),
+                            const SizedBox(height: 4),
+                            const Text('OTP sent to customer only at handover.', style: TextStyle(fontSize: 11, color: AppTheme.skyBlue)),
                           ],
                         ),
                       ),
@@ -354,11 +508,74 @@ Future<void> showTicketDetailSheet(
                 ),
                 const SizedBox(height: 14),
 
+                // Payment Slip Card (Module 12)
+                if (paymentData != null)
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: AppTheme.elevatedBg(ctx).withValues(alpha: 0.35),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: AppTheme.borderCol(ctx)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text('Payment Slip • ${paymentData!['receipt_number']}',
+                                style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: AppTheme.statusColor((paymentData!['payment_status'] ?? 'pending').toString()).withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                (paymentData!['payment_status'] ?? 'pending').toString().toUpperCase(),
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: AppTheme.statusColor((paymentData!['payment_status'] ?? 'pending').toString()),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          'Base INR ${paymentData!['amount']} + Tax INR ${paymentData!['tax_amount']} = Total INR ${paymentData!['total_amount']}',
+                          style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: () => _launchExternalUri(ctx, receiptUrl),
+                                icon: const Icon(Icons.receipt_long_rounded, size: 16),
+                                label: const Text('Open Slip'),
+                              ),
+                            ),
+                            if (paymentData!['payment_status'] != 'paid') ...[
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: ElevatedButton.icon(
+                                  onPressed: openDeskPaymentDialog,
+                                  icon: const Icon(Icons.payments_outlined, size: 16),
+                                  label: const Text('Settle Desk POS'),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                const SizedBox(height: 14),
+
                 // Send Customer Ticket via SMS / WhatsApp
-                const Text(
-                  'Send Digital Ticket to Customer',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
-                ),
+                const Text('Send Secure Web Ticket Link', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
                 const SizedBox(height: 8),
                 Row(
                   children: [
@@ -395,9 +612,7 @@ Future<void> showTicketDetailSheet(
                       child: OutlinedButton.icon(
                         onPressed: () {
                           Clipboard.setData(ClipboardData(text: publicUrl));
-                          ScaffoldMessenger.of(ctx).showSnackBar(
-                            const SnackBar(content: Text('Ticket link copied to clipboard')),
-                          );
+                          ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Secure ticket link copied')));
                         },
                         icon: const Icon(Icons.copy_rounded, size: 17),
                         label: const Text('Copy Link'),
@@ -405,112 +620,102 @@ Future<void> showTicketDetailSheet(
                     ),
                   ],
                 ),
-
                 if (deliveryBanner != null) ...[
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 8),
                   Container(
-                    padding: const EdgeInsets.all(12),
+                    padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: AppTheme.softBlueTint.withValues(alpha: 0.45),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: AppTheme.skyBlue.withValues(alpha: 0.35)),
+                      color: AppTheme.skyBlue.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(10),
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(deliveryBanner!, style: const TextStyle(fontSize: 12)),
-                        if (launchSmsUri != null || launchWaUrl != null) ...[
-                          const SizedBox(height: 8),
+                        if (launchSmsUri != null || launchWaUrl != null)
                           Wrap(
                             spacing: 8,
                             children: [
                               if (launchSmsUri != null)
-                                ActionChip(
-                                  label: const Text('Open Phone SMS App'),
-                                  onPressed: () => _launchExternalUri(ctx, launchSmsUri!),
-                                ),
+                                ActionChip(label: const Text('Open SMS App'), onPressed: () => _launchExternalUri(ctx, launchSmsUri!)),
                               if (launchWaUrl != null)
-                                ActionChip(
-                                  label: const Text('Open WhatsApp App'),
-                                  onPressed: () => _launchExternalUri(ctx, launchWaUrl!),
-                                ),
+                                ActionChip(label: const Text('Open WhatsApp'), onPressed: () => _launchExternalUri(ctx, launchWaUrl!)),
                             ],
                           ),
-                        ],
                       ],
                     ),
                   ),
                 ],
                 const SizedBox(height: 16),
 
-                // Inspection Photos
-                Text(
-                  'Vehicle Camera Photos (${images.length})',
-                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
-                ),
-                const SizedBox(height: 8),
-                if (images.isEmpty)
-                  const Text(
-                    'No photos attached yet.',
-                    style: TextStyle(fontSize: 12.5, color: AppTheme.textMuted),
-                  )
-                else
-                  SizedBox(
-                    height: 112,
-                    child: ListView.separated(
-                      scrollDirection: Axis.horizontal,
-                      itemCount: images.length,
-                      separatorBuilder: (_, __) => const SizedBox(width: 10),
-                      itemBuilder: (_, idx) {
-                        final img = images[idx] as Map<String, dynamic>;
-                        final rawPath = (img['file_path'] ?? '').toString();
-                        final fullUrl = rawPath.startsWith('http') ? rawPath : '${_serverOrigin()}$rawPath';
-                        return Container(
-                          width: 140,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: AppTheme.borderNavy),
-                            color: AppTheme.darkNavy,
-                          ),
-                          clipBehavior: Clip.antiAlias,
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              Image.network(
-                                fullUrl,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, __, ___) => const Center(
-                                  child: Icon(Icons.image_not_supported, color: AppTheme.textMuted),
-                                ),
-                              ),
-                              Positioned(
-                                bottom: 6,
-                                left: 6,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: AppTheme.bgCanvas.withValues(alpha: 0.85),
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: Text(
-                                    (img['angle'] ?? 'photo').toString().toUpperCase(),
-                                    style: const TextStyle(
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w800,
-                                      color: AppTheme.skyBlue,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        );
-                      },
+                // Before Parking & After Handover Photos + Side-by-Side Comparison (Module 9)
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text('Before Parking (${beforePhotos.length}) • After (${afterPhotos.length})',
+                        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+                    TextButton(
+                      onPressed: () => setSheetState(() => showComparison = !showComparison),
+                      child: Text(showComparison ? 'Gallery View' : 'Side-by-Side'),
                     ),
-                  ),
-                const SizedBox(height: 18),
+                  ],
+                ),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final ang in const ['front', 'rear', 'left', 'right', 'damage'])
+                      ActionChip(
+                        avatar: const Icon(Icons.add_a_photo_outlined, size: 15),
+                        label: Text('After: ${ang.toUpperCase()}', style: const TextStyle(fontSize: 11)),
+                        onPressed: capturingAfter ? null : () => captureAfterHandoverPhoto(ang),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 10),
 
-                // Operations Actions
+                if (showComparison && pairs.isNotEmpty)
+                  ...pairs.map((rawPair) {
+                    final pair = rawPair as Map<String, dynamic>;
+                    final b = pair['before'] as Map<String, dynamic>?;
+                    final a = pair['after'] as Map<String, dynamic>?;
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      child: Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('Comparison • ${(pair['angle'] ?? '').toString().toUpperCase()}',
+                                style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5)),
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                Expanded(child: _photoBox(ctx, b, 'BEFORE')),
+                                const SizedBox(width: 8),
+                                Expanded(child: _photoBox(ctx, a, 'AFTER')),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  })
+                else ...[
+                  if (beforePhotos.isNotEmpty) ...[
+                    const Text('BEFORE PARKING', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: AppTheme.skyBlue)),
+                    const SizedBox(height: 6),
+                    _photoStrip(ctx, beforePhotos),
+                  ],
+                  if (afterPhotos.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    const Text('AFTER HANDOVER', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: AppTheme.emeraldGreen)),
+                    const SizedBox(height: 6),
+                    _photoStrip(ctx, afterPhotos),
+                  ],
+                ],
+
+                const SizedBox(height: 16),
                 Row(
                   children: [
                     Expanded(
@@ -522,11 +727,7 @@ Future<void> showTicketDetailSheet(
                           Navigator.push(
                             context,
                             MaterialPageRoute(
-                              builder: (_) => LiveMapScreen(
-                                ticketId: ticketId,
-                                ticketUuid: ticketUuid,
-                                vehiclePlate: plate,
-                              ),
+                              builder: (_) => LiveMapScreen(ticketId: ticketId, ticketUuid: ticketUuid, vehiclePlate: plate),
                             ),
                           );
                         },
@@ -537,8 +738,8 @@ Future<void> showTicketDetailSheet(
                       Expanded(
                         child: ElevatedButton.icon(
                           style: ElevatedButton.styleFrom(backgroundColor: AppTheme.emeraldGreen),
-                          icon: const Icon(Icons.verified_rounded, size: 18),
-                          label: const Text('Hand Over'),
+                          icon: const Icon(Icons.verified_user_rounded, size: 18),
+                          label: const Text('OTP Handover'),
                           onPressed: () async {
                             final ok = await showHandoverVerificationDialog(
                               ctx,
@@ -563,5 +764,63 @@ Future<void> showTicketDetailSheet(
         },
       );
     },
+  );
+}
+
+Widget _photoStrip(BuildContext ctx, List<dynamic> list) {
+  return SizedBox(
+    height: 110,
+    child: ListView.separated(
+      scrollDirection: Axis.horizontal,
+      itemCount: list.length,
+      separatorBuilder: (_, __) => const SizedBox(width: 8),
+      itemBuilder: (_, idx) => SizedBox(width: 138, child: _photoBox(ctx, list[idx] as Map<String, dynamic>, null)),
+    ),
+  );
+}
+
+Widget _photoBox(BuildContext ctx, Map<String, dynamic>? img, String? badgeLabel) {
+  if (img == null) {
+    return Container(
+      height: 105,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppTheme.borderCol(ctx)),
+      ),
+      child: Text('No $badgeLabel photo', style: TextStyle(fontSize: 11, color: AppTheme.mutedCol(ctx))),
+    );
+  }
+  final rawPath = (img['url'] ?? img['file_path'] ?? '').toString();
+  final fullUrl = rawPath.startsWith('http') ? rawPath : '${_serverOrigin()}$rawPath';
+  return Container(
+    height: 105,
+    decoration: BoxDecoration(
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(color: AppTheme.borderCol(ctx)),
+    ),
+    clipBehavior: Clip.antiAlias,
+    child: Stack(
+      fit: StackFit.expand,
+      children: [
+        Image.network(
+          fullUrl,
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => const Center(child: Icon(Icons.image_not_supported)),
+        ),
+        Positioned(
+          bottom: 5,
+          left: 5,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(6)),
+            child: Text(
+              badgeLabel != null ? '$badgeLabel • ${(img['angle'] ?? '').toString().toUpperCase()}' : (img['angle'] ?? '').toString().toUpperCase(),
+              style: const TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: AppTheme.skyBlue),
+            ),
+          ),
+        ),
+      ],
+    ),
   );
 }

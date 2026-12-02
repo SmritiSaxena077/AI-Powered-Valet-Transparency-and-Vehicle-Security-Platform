@@ -27,12 +27,14 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen> {
 
   // Angle -> Local file path captured from real camera
   final Map<String, String> _capturedPhotos = {};
+  final List<String> _extraDamagePhotos = [];
   static const List<Map<String, dynamic>> _photoAngles = [
     {'key': 'front', 'label': 'Front View', 'required': true},
     {'key': 'rear', 'label': 'Rear View', 'required': true},
     {'key': 'left', 'label': 'Left Side', 'required': true},
     {'key': 'right', 'label': 'Right Side', 'required': true},
     {'key': 'interior', 'label': 'Interior (Opt.)', 'required': false},
+    {'key': 'damage', 'label': 'Damage / Scratch', 'required': false},
   ];
 
   bool _loadingSlots = true;
@@ -150,7 +152,16 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen> {
           ticketId: ticketId,
           filePath: entry.value,
           angle: entry.key,
-          phase: 'check_in',
+          phase: 'before_parking',
+        );
+      }
+      for (final extraPath in _extraDamagePhotos) {
+        await ApiService.uploadInspectionPhoto(
+          ticketId: ticketId,
+          filePath: extraPath,
+          angle: 'damage',
+          phase: 'before_parking',
+          damageNotes: 'Extra damage detail captured at check-in',
         );
       }
 
@@ -436,7 +447,29 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen> {
                 );
               },
             ),
-            const SizedBox(height: 20),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final XFile? extra = await _picker.pickImage(source: ImageSource.camera, imageQuality: 85, maxWidth: 1600);
+                    if (extra != null && mounted) {
+                      setState(() => _extraDamagePhotos.add(extra.path));
+                    }
+                  },
+                  icon: const Icon(Icons.add_a_photo_outlined, size: 17),
+                  label: Text('Add Extra Damage Photo (${_extraDamagePhotos.length})'),
+                ),
+                if (_extraDamagePhotos.isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: () => setState(() => _extraDamagePhotos.clear()),
+                    child: const Text('Clear Extra', style: TextStyle(color: AppTheme.alertCoral)),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 16),
 
             // Section 4: Assign Zone, Floor & Slot
             _sectionHeader('4. Assign Parking Zone, Floor & Slot', Icons.grid_view_rounded),
@@ -496,7 +529,7 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen> {
                         decoration: BoxDecoration(
                           color: selected
                               ? AppTheme.electricBlue
-                              : AppTheme.surfaceCard,
+                              : AppTheme.cardBg(context),
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(
                             color: selected ? AppTheme.skyBlue : AppTheme.emeraldGreen.withValues(alpha: 0.4),
@@ -507,13 +540,17 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen> {
                           children: [
                             Text(
                               (s['slot_number'] ?? '').toString(),
-                              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                              style: TextStyle(
+                                fontWeight: FontWeight.w800,
+                                fontSize: 13,
+                                color: selected ? Colors.white : AppTheme.primaryText(context),
+                              ),
                             ),
                             Text(
                               '${s['floor_level'] ?? ''} • ${s['slot_type'] ?? ''}',
                               style: TextStyle(
                                 fontSize: 10,
-                                color: selected ? Colors.white70 : AppTheme.textMuted,
+                                color: selected ? Colors.white70 : AppTheme.mutedCol(context),
                               ),
                             ),
                           ],
@@ -556,7 +593,7 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen> {
           const SizedBox(width: 8),
           Text(
             title,
-            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: AppTheme.textPrimary),
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: AppTheme.primaryText(context)),
           ),
         ],
       ),

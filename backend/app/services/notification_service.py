@@ -77,7 +77,7 @@ class NotificationService:
         if user.role in ("valet_staff", "admin"):
             pending_reqs = (
                 db.query(RetrievalRequest)
-                .filter(RetrievalRequest.status.in_(["queued", "assigned", "fetching", "ready"]))
+                .filter(RetrievalRequest.status.in_(["queued", "locating", "assigned", "preparing", "fetching", "on_the_way", "ready"]))
                 .order_by(RetrievalRequest.requested_at.desc())
                 .limit(20)
                 .all()

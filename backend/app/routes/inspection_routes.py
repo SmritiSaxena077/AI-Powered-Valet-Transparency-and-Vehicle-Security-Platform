@@ -14,30 +14,47 @@ from app.core.config import settings
 from app.ai_models.damage_detection.damage_detection import VehicleDamageDetector
 from app.ai_models.damage_detection.image_processing import VehicleImageComparator
 from app.services.notification_service import NotificationService
+from app.services.storage_service import StorageService
 
 router = APIRouter(prefix="/api/inspection", tags=["Inspection & AI Damage Assessment"])
 
 detector = VehicleDamageDetector()
 comparator = VehicleImageComparator(detector)
 
+
+def _normalize_phase(raw: str) -> str:
+    val = (raw or "before_parking").strip().lower()
+    if val in ("check_in", "before", "before_parking"):
+        return "before_parking"
+    if val in ("check_out", "after", "after_handover"):
+        return "after_handover"
+    return "before_parking"
+
+
 @router.post("/upload/{ticket_id}")
 async def upload_inspection_image(
     ticket_id: int,
-    phase: str = Form("check_in"),  # check_in, check_out
-    angle: str = Form("front"),     # front, rear, left, right, interior
+    phase: str = Form("before_parking"),  # before_parking (check_in), after_handover (check_out)
+    angle: str = Form("front"),           # front, rear, left, right, interior, damage
+    damage_notes: Optional[str] = Form(None),
     file: UploadFile = File(...),
     current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
     """
-    Upload a vehicle inspection photograph (front, rear, left, right, interior),
-    automatically run AI damage detection, and record findings in the database.
+    Upload a vehicle inspection photograph against the same vehicle_id & ticket_id,
+    preserve original photos + UTC timestamp, mirror to Supabase Storage if configured,
+    and run AI condition analysis.
     """
     ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Valet ticket not found.")
 
-    # Validate file extension
+    norm_phase = _normalize_phase(phase)
+    clean_angle = (angle or "front").strip().lower()
+    if clean_angle not in ("front", "rear", "left", "right", "interior", "damage"):
+        clean_angle = "damage"
+
     ext = Path(file.filename or "photo.jpg").suffix.lower() or ".jpg"
     if ext not in [".jpg", ".jpeg", ".png", ".webp"]:
         raise HTTPException(status_code=400, detail="Invalid image format. Allowed: JPG, PNG, WEBP.")
@@ -45,79 +62,89 @@ async def upload_inspection_image(
     upload_dir = Path(settings.UPLOAD_DIR)
     upload_dir.mkdir(parents=True, exist_ok=True)
 
-    filename = f"ticket_{ticket_id}_{phase}_{angle}_{int(datetime.now().timestamp())}{ext}"
+    ts_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    filename = f"veh_{ticket.vehicle_id}_tkt_{ticket_id}_{norm_phase}_{clean_angle}_{ts_ms}{ext}"
     saved_path = upload_dir / filename
 
     with open(saved_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    static_file_path = f"/{settings.UPLOAD_DIR}/{filename}"
+    stored_url, storage_backend = StorageService.save_vehicle_photo(saved_path, filename)
 
-    # 1. Save Image Record linked to both ticket and vehicle
     img_record = VehicleImage(
         ticket_id=ticket.id,
         vehicle_id=ticket.vehicle_id,
-        phase=phase,
-        angle=angle,
-        file_path=static_file_path,
+        phase=norm_phase,
+        angle=clean_angle,
+        file_path=stored_url,
+        storage_backend=storage_backend,
+        damage_notes=damage_notes.strip() if damage_notes else None,
         uploaded_at=datetime.now(timezone.utc)
     )
     db.add(img_record)
     db.commit()
     db.refresh(img_record)
 
-    # 2. Run Automated AI Damage Detection
+    # 2. Run Automated AI Damage Detection on local captured file
     try:
         detected_damages, annotated_path, detection_mode = detector.detect_damages(str(saved_path))
         static_annotated_path = f"/static/inspections/{Path(annotated_path).name}"
 
-        # Persist detected damage items
-        saved_damage_reports = []
         for dmg in detected_damages:
             dr = DamageReport(
                 ticket_id=ticket.id,
                 image_id=img_record.id,
-                phase=phase,
-                angle=angle,
+                phase=norm_phase,
+                angle=clean_angle,
                 damage_type=dmg["damage_type"],
                 severity=dmg["severity"],
                 confidence_score=dmg["confidence_score"],
                 bounding_box=json.dumps(dmg["bounding_box"]),
-                is_new_damage=False,
+                is_new_damage=(norm_phase == "after_handover"),
                 detection_method=detection_mode,
                 annotated_image_path=static_annotated_path,
-                comparison_summary=f"Detected {dmg['severity']} {dmg['damage_type']} during {phase} visual inspection.",
+                comparison_summary=f"Detected {dmg['severity']} {dmg['damage_type']} during {norm_phase} visual inspection.",
                 created_at=datetime.now(timezone.utc)
             )
             db.add(dr)
-            saved_damage_reports.append(dr)
 
         db.commit()
 
-        # Update ticket check-in time if first check-in image
-        if phase == "check_in" and ticket.status == "requested":
+        if norm_phase == "before_parking" and ticket.status == "requested":
             ticket.status = "checked_in"
             ticket.check_in_time = datetime.now(timezone.utc)
             db.commit()
 
         return {
-            "message": "Image uploaded and AI condition scan completed.",
+            "message": "Image uploaded and preserved with timestamp.",
             "image_id": img_record.id,
-            "file_path": static_file_path,
+            "ticket_id": ticket.id,
+            "vehicle_id": ticket.vehicle_id,
+            "phase": norm_phase,
+            "angle": clean_angle,
+            "file_path": stored_url,
+            "storage_backend": storage_backend,
             "annotated_image_path": static_annotated_path,
             "detection_mode": detection_mode,
             "damages_found_count": len(detected_damages),
-            "damages": detected_damages
+            "damages": detected_damages,
+            "uploaded_at": img_record.uploaded_at.isoformat() if img_record.uploaded_at else None,
         }
 
     except Exception as e:
         print(f"[AI INSPECTION ERROR] {e}")
         return {
-            "message": "Image uploaded successfully (AI scan warning).",
+            "message": "Image uploaded and preserved (AI scan warning).",
             "image_id": img_record.id,
-            "file_path": static_file_path,
+            "ticket_id": ticket.id,
+            "vehicle_id": ticket.vehicle_id,
+            "phase": norm_phase,
+            "angle": clean_angle,
+            "file_path": stored_url,
+            "storage_backend": storage_backend,
             "damages_found_count": 0,
-            "damages": []
+            "damages": [],
+            "uploaded_at": img_record.uploaded_at.isoformat() if img_record.uploaded_at else None,
         }
 
 @router.delete("/image/{image_id}")
@@ -141,16 +168,55 @@ def get_ticket_inspection_report(
     current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
-    """Retrieve full visual inspection records, uploaded images, and damage assessments for a ticket."""
+    """Retrieve BEFORE PARKING vs AFTER HANDOVER vehicle photos and side-by-side comparison pairs."""
     ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found.")
 
-    images = db.query(VehicleImage).filter(VehicleImage.ticket_id == ticket_id).all()
+    images = (
+        db.query(VehicleImage)
+        .filter(VehicleImage.ticket_id == ticket_id)
+        .order_by(VehicleImage.uploaded_at.asc())
+        .all()
+    )
     damages = db.query(DamageReport).filter(DamageReport.ticket_id == ticket_id).all()
+
+    before_photos = []
+    after_photos = []
+    all_images = []
+    for img in images:
+        item = {
+            "id": img.id,
+            "vehicle_id": img.vehicle_id,
+            "ticket_id": img.ticket_id,
+            "phase": _normalize_phase(img.phase),
+            "angle": img.angle,
+            "url": img.file_path,
+            "storage_backend": img.storage_backend,
+            "damage_notes": img.damage_notes,
+            "uploaded_at": img.uploaded_at.isoformat() if img.uploaded_at else None,
+        }
+        all_images.append(item)
+        if item["phase"] == "after_handover":
+            after_photos.append(item)
+        else:
+            before_photos.append(item)
+
+    # Side-by-side pairs per angle
+    side_by_side = []
+    for ang in ("front", "rear", "left", "right", "interior", "damage"):
+        b = [p for p in before_photos if p["angle"] == ang]
+        a = [p for p in after_photos if p["angle"] == ang]
+        if b or a:
+            side_by_side.append({
+                "angle": ang,
+                "before": b[-1] if b else None,
+                "after": a[-1] if a else None,
+            })
 
     return {
         "ticket_id": ticket.id,
+        "vehicle_id": ticket.vehicle_id,
         "ticket_uuid": ticket.ticket_uuid,
         "vehicle": {
             "plate": ticket.vehicle.license_plate,
@@ -160,16 +226,10 @@ def get_ticket_inspection_report(
         },
         "total_images_captured": len(images),
         "total_damages_recorded": len(damages),
-        "images": [
-            {
-                "id": img.id,
-                "phase": img.phase,
-                "angle": img.angle,
-                "url": img.file_path,
-                "uploaded_at": img.uploaded_at
-            }
-            for img in images
-        ],
+        "before_parking_photos": before_photos,
+        "after_handover_photos": after_photos,
+        "side_by_side_comparison": side_by_side,
+        "images": all_images,
         "damage_reports": [
             {
                 "id": dr.id,
@@ -201,13 +261,13 @@ def compare_checkin_checkout_damages(
     """
     checkin_img = db.query(VehicleImage).filter(
         VehicleImage.ticket_id == ticket_id,
-        VehicleImage.phase == "check_in",
+        VehicleImage.phase.in_(["check_in", "before_parking"]),
         VehicleImage.angle == angle
     ).first()
 
     checkout_img = db.query(VehicleImage).filter(
         VehicleImage.ticket_id == ticket_id,
-        VehicleImage.phase == "check_out",
+        VehicleImage.phase.in_(["check_out", "after_handover"]),
         VehicleImage.angle == angle
     ).first()
 

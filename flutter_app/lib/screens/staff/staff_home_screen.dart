@@ -6,6 +6,7 @@ import '../../providers/auth_provider.dart';
 import '../../services/api_service.dart';
 import '../tracking/live_map_screen.dart';
 import '../tracking/vehicle_gps_tracker_screen.dart';
+import '../../widgets/settings_sheet.dart';
 import 'ticket_detail_sheet.dart';
 import 'vehicle_registration_screen.dart';
 
@@ -261,6 +262,11 @@ class _StaffHomeScreenState extends State<StaffHomeScreen> {
           ),
           IconButton(tooltip: 'Refresh', onPressed: _refresh, icon: const Icon(Icons.refresh)),
           IconButton(
+            tooltip: 'Settings & Theme',
+            onPressed: () => showAppSettingsSheet(context),
+            icon: const Icon(Icons.settings_outlined),
+          ),
+          IconButton(
             tooltip: 'Logout',
             onPressed: () => context.read<AuthProvider>().logout(),
             icon: const Icon(Icons.logout_rounded),
@@ -416,14 +422,23 @@ class _StaffHomeScreenState extends State<StaffHomeScreen> {
           const SizedBox(height: 12),
 
           if (filtered.isEmpty)
-            const Card(
+            Card(
               child: Padding(
-                padding: EdgeInsets.all(24),
-                child: Center(
-                  child: Text(
-                    'No matching active vehicles found.',
-                    style: TextStyle(color: AppTheme.textMuted),
-                  ),
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  children: [
+                    Icon(Icons.directions_car_outlined, size: 40, color: AppTheme.mutedCol(context)),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'No vehicles registered yet',
+                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Tap Register Vehicle above to check in a car.',
+                      style: TextStyle(fontSize: 12, color: AppTheme.mutedCol(context)),
+                    ),
+                  ],
                 ),
               ),
             )
@@ -450,19 +465,25 @@ class _StaffHomeScreenState extends State<StaffHomeScreen> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Row(
-                              children: [
-                                Text(
-                                  plate,
-                                  style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
-                                ),
-                                const SizedBox(width: 8),
-                                Text(
-                                  (t['ticket_uuid'] ?? '').toString(),
-                                  style: const TextStyle(fontSize: 11.5, color: AppTheme.skyBlue, fontWeight: FontWeight.w600),
-                                ),
-                              ],
+                            Expanded(
+                              child: Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      plate,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    (t['ticket_uuid'] ?? '').toString(),
+                                    style: const TextStyle(fontSize: 11, color: AppTheme.skyBlue, fontWeight: FontWeight.w600),
+                                  ),
+                                ],
+                              ),
                             ),
+                            const SizedBox(width: 8),
                             Container(
                               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                               decoration: BoxDecoration(
@@ -653,49 +674,55 @@ class _StaffHomeScreenState extends State<StaffHomeScreen> {
                           style: const TextStyle(fontSize: 12, color: AppTheme.textMuted),
                         ),
                         const SizedBox(height: 14),
-                        Row(
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
                           children: [
                             if (status == 'queued')
-                              Expanded(
-                                child: ElevatedButton.icon(
-                                  icon: const Icon(Icons.directions_run_rounded, size: 18),
-                                  label: const Text('Accept & Preparing'),
-                                  onPressed: () => _advanceRetrieval(q['id'], 'preparing'),
-                                ),
+                              ElevatedButton.icon(
+                                icon: const Icon(Icons.search_rounded, size: 17),
+                                label: const Text('Locating Vehicle'),
+                                onPressed: () => _advanceRetrieval(q['id'], 'locating'),
                               ),
-                            if (status == 'preparing' || status == 'assigned' || status == 'fetching')
-                              Expanded(
-                                child: ElevatedButton.icon(
-                                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0284C7)),
-                                  icon: const Icon(Icons.car_rental_rounded, size: 18),
-                                  label: const Text('Mark Ready for Pickup'),
-                                  onPressed: () => _advanceRetrieval(q['id'], 'ready'),
-                                ),
+                            if (status == 'queued' || status == 'locating' || status == 'assigned')
+                              ElevatedButton.icon(
+                                icon: const Icon(Icons.directions_run_rounded, size: 17),
+                                label: const Text('Being Retrieved'),
+                                onPressed: () => _advanceRetrieval(q['id'], 'preparing'),
                               ),
-                            if (status == 'ready' || status == 'preparing' || status == 'assigned') ...[
-                              if (status != 'ready') const SizedBox(width: 8),
-                              Expanded(
-                                child: ElevatedButton.icon(
-                                  style: ElevatedButton.styleFrom(backgroundColor: AppTheme.emeraldGreen),
-                                  icon: const Icon(Icons.verified_user_rounded, size: 18),
-                                  label: const Text('Verify & Hand Over'),
-                                  onPressed: () async {
-                                    final ok = await showHandoverVerificationDialog(
-                                      context,
-                                      requestId: q['id'],
-                                      ticketId: q['ticket_id'],
-                                      plate: plate,
-                                      customerName: custName,
-                                      slotNumber: slotNum,
-                                    );
-                                    if (ok) {
-                                      _snack('Handover verified & Slot $slotNum released!');
-                                      _refresh();
-                                    }
-                                  },
-                                ),
+                            if (status == 'preparing' || status == 'locating')
+                              ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0369A1)),
+                                icon: const Icon(Icons.commute_rounded, size: 17),
+                                label: const Text('On Way To Exit'),
+                                onPressed: () => _advanceRetrieval(q['id'], 'on_the_way'),
                               ),
-                            ],
+                            if (status == 'preparing' || status == 'assigned' || status == 'fetching' || status == 'on_the_way')
+                              ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0284C7)),
+                                icon: const Icon(Icons.car_rental_rounded, size: 17),
+                                label: const Text('Ready At Exit'),
+                                onPressed: () => _advanceRetrieval(q['id'], 'ready'),
+                              ),
+                            if (status == 'ready' || status == 'on_the_way' || status == 'preparing')
+                              ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(backgroundColor: AppTheme.emeraldGreen),
+                                icon: const Icon(Icons.verified_user_rounded, size: 17),
+                                label: const Text('OTP Handover'),
+                                onPressed: () async {
+                                  final ok = await showHandoverVerificationDialog(
+                                    context,
+                                    ticketId: q['ticket_id'],
+                                    plate: plate,
+                                    customerName: custName,
+                                    slotNumber: slotNum,
+                                  );
+                                  if (ok) {
+                                    _snack('OTP verified & Slot $slotNum released!');
+                                    _refresh();
+                                  }
+                                },
+                              ),
                           ],
                         ),
                       ],
@@ -963,10 +990,26 @@ class _StaffHomeScreenState extends State<StaffHomeScreen> {
                       onPressed: activeTickets.isEmpty
                           ? null
                           : () async {
-                              final tId = activeTickets.first['id'];
-                              await ApiService.assignGpsDevice(d['device_id'], tId);
-                              _snack('Assigned ${d['device_id']} to Ticket #$tId');
-                              _refresh();
+                              final picked = await showDialog<int>(
+                                context: context,
+                                builder: (dCtx) => SimpleDialog(
+                                  title: Text('Pair ${d['device_id']} to Vehicle'),
+                                  children: activeTickets.map((rawT) {
+                                    final tk = rawT as Map<String, dynamic>;
+                                    final vh = (tk['vehicle'] as Map<String, dynamic>?) ?? {};
+                                    final sl = (tk['parking_slot'] as Map<String, dynamic>?) ?? {};
+                                    return SimpleDialogOption(
+                                      onPressed: () => Navigator.pop(dCtx, tk['id'] as int),
+                                      child: Text('${vh['license_plate'] ?? tk['ticket_uuid']} • Slot ${sl['slot_number'] ?? 'Pending'}'),
+                                    );
+                                  }).toList(),
+                                ),
+                              );
+                              if (picked != null) {
+                                await ApiService.assignGpsDevice(d['device_id'], picked);
+                                _snack('Assigned ${d['device_id']} to Ticket #$picked');
+                                _refresh();
+                              }
                             },
                       child: const Text('Pair'),
                     ),

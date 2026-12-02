@@ -44,6 +44,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
 def decode_token(token: str, db: Optional[Session] = None) -> dict:
     """
     Decode and validate either a backend-issued JWT or a Supabase Auth JWT.
+    Always resolves a real local User record instead of a synthetic placeholder.
     """
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
@@ -55,26 +56,56 @@ def decode_token(token: str, db: Optional[Session] = None) -> dict:
             headers={"WWW-Authenticate": "Bearer"},
         )
     except jwt.InvalidTokenError:
-        # Try verifying as a Supabase Auth JWT
         sb_user = SupabaseAuthService.verify_supabase_token(token)
-        if sb_user and sb_user.get("email"):
+        if sb_user and sb_user.get("email") and db is not None:
             email = sb_user["email"].lower().strip()
             meta = sb_user.get("user_metadata") or {}
-            local_user = db.query(User).filter(User.email == email).first() if db else None
-            if local_user:
-                return {
-                    "sub": str(local_user.id),
-                    "email": local_user.email,
-                    "role": local_user.role,
-                    "full_name": local_user.full_name,
-                    "auth_provider": "supabase",
-                }
-            role = meta.get("role", "valet_staff")
+            local_user = db.query(User).filter(User.email == email).first()
+            if not local_user:
+                meta_role = str(meta.get("role", "valet_staff")).lower().strip()
+                if meta_role == "customer":
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="This application is strictly for Valet Staff and Management.",
+                    )
+                from app.models.models import ValetStaff
+                local_user = User(
+                    email=email,
+                    hashed_password=get_password_hash(token[-16:] + "SbAuth!26"),
+                    full_name=meta.get("full_name") or email.split("@")[0].title(),
+                    phone=meta.get("phone"),
+                    role="valet_staff",
+                    is_super_admin=False,
+                    is_active=True,
+                )
+                db.add(local_user)
+                db.commit()
+                db.refresh(local_user)
+                db.add(ValetStaff(
+                    user_id=local_user.id,
+                    employee_code=f"VALET-{local_user.id:03d}",
+                    phone_number=meta.get("phone"),
+                    shift_status="active",
+                    total_retrievals=0,
+                    rating=5.0,
+                ))
+                db.commit()
+
+            if not local_user.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Account deactivated by Management.",
+                )
+            if local_user.role not in ("valet_staff", "admin"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access restricted to Valet Staff and Management.",
+                )
             return {
-                "sub": "0",
-                "email": email,
-                "role": role,
-                "full_name": meta.get("full_name", email.split("@")[0]),
+                "sub": str(local_user.id),
+                "email": local_user.email,
+                "role": local_user.role,
+                "full_name": local_user.full_name,
                 "auth_provider": "supabase",
             }
 
@@ -86,7 +117,7 @@ def decode_token(token: str, db: Optional[Session] = None) -> dict:
 
 
 def require_roles(allowed_roles: List[str]):
-    """FastAPI dependency to enforce role-based access control (RBAC)."""
+    """FastAPI dependency to enforce active status and role-based access control (RBAC)."""
     def role_checker(
         credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
         db: Session = Depends(get_db),
@@ -99,12 +130,28 @@ def require_roles(allowed_roles: List[str]):
             )
         token = credentials.credentials
         payload = decode_token(token, db=db)
-        user_role = payload.get("role")
-        if not user_role or user_role not in allowed_roles:
+
+        user_id = payload.get("sub")
+        if not user_id or str(user_id) == "0":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid user identity in token.",
+            )
+
+        db_user = db.query(User).filter(User.id == int(user_id)).first()
+        if not db_user or not db_user.is_active:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Access denied. Requires one of roles: {', '.join(allowed_roles)}",
+                detail="Your account is inactive or no longer authorized.",
             )
+        if db_user.role not in allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied. Insufficient privileges for this resource.",
+            )
+
+        payload["role"] = db_user.role
+        payload["full_name"] = db_user.full_name
         return payload
 
     return role_checker

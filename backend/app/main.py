@@ -21,6 +21,7 @@ from app.routes.prediction_routes import router as prediction_router
 from app.routes.admin_routes import router as admin_router
 from app.routes.notification_routes import router as notification_router
 from app.routes.public_ticket_routes import router as public_ticket_router
+from app.routes.payment_routes import router as payment_router
 from app.services.supabase_auth_service import SupabaseAuthService
 
 # Initialize FastAPI application
@@ -35,11 +36,11 @@ app = FastAPI(
     redoc_url="/redoc"
 )
 
-# CORS Configuration
+# CORS Configuration (wildcard origins must not enable credentials simultaneously)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -65,6 +66,7 @@ app.include_router(prediction_router)
 app.include_router(admin_router)
 app.include_router(notification_router)
 app.include_router(public_ticket_router)
+app.include_router(payment_router)
 
 @app.on_event("startup")
 def on_startup():

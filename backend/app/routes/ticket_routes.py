@@ -1,4 +1,5 @@
 import uuid
+import secrets
 from datetime import datetime, timezone
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -13,10 +14,12 @@ from app.schemas.schemas import (
     TicketCreate, TicketOut, TicketStatusUpdate, TicketAssignSlot,
     StaffVehicleRegisterRequest, SendTicketRequest
 )
+from app.core.config import settings
 from app.core.security import require_roles
 from app.utils.qr_generator import generate_ticket_qr_base64
 from app.services.notification_service import NotificationService
 from app.services.messaging_service import MessagingService
+from app.routes.payment_routes import ensure_ticket_payment_record
 
 router = APIRouter(prefix="/api/tickets", tags=["Valet Tickets"])
 
@@ -112,14 +115,19 @@ def staff_register_vehicle(
     # Find staff profile of logged-in attendant if exists
     staff_prof = db.query(ValetStaff).filter(ValetStaff.user_id == user_id).first()
 
-    # Assign slot & generate unique ticket
+    # Assign slot & generate unique ticket with unguessable public access token
     now = datetime.now(timezone.utc)
     slot.status = "occupied"
     t_uuid = f"TKT-{uuid.uuid4().hex[:8].upper()}"
-    pin = str(uuid.uuid4().int % 9000 + 1000)
+    public_token = secrets.token_urlsafe(24)
+    pin = str(secrets.randbelow(9000) + 1000)
+    base_fee = float(settings.VALET_BASE_FEE_INR)
+    tax_amt = round(base_fee * (settings.VALET_TAX_RATE_PCT / 100.0), 2)
+    total_fee = round(base_fee + tax_amt, 2)
 
     new_ticket = ValetTicket(
         ticket_uuid=t_uuid,
+        public_access_token=public_token,
         customer_id=user_id,
         walkin_customer_id=customer.id,
         customer_name=clean_name,
@@ -132,8 +140,10 @@ def staff_register_vehicle(
         parked_time=now,
         qr_code_token=f"QR-{t_uuid}",
         pin_code=pin,
-        fee=30.0,
-        payment_status="unpaid",
+        base_fee=base_fee,
+        tax_amount=tax_amt,
+        fee=total_fee,
+        payment_status="pending",
         ticket_delivery_status="pending",
         notes=payload.notes or f"Registered by staff at Zone {slot.section} ({slot.floor_level}), Slot {slot.slot_number}",
         created_at=now,
@@ -141,6 +151,8 @@ def staff_register_vehicle(
     db.add(new_ticket)
     db.commit()
     db.refresh(new_ticket)
+
+    ensure_ticket_payment_record(db, new_ticket)
 
     NotificationService.log_activity(
         db,
@@ -308,13 +320,14 @@ def get_ticket_qr_code(
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found.")
 
-    qr_base64 = generate_ticket_qr_base64(ticket.ticket_uuid, ticket.pin_code or "1234")
-    public_url = MessagingService.build_ticket_url(ticket.ticket_uuid)
+    token = ticket.public_access_token or ticket.ticket_uuid
+    public_url = MessagingService.build_ticket_url(ticket)
+    qr_base64 = generate_ticket_qr_base64(ticket.ticket_uuid, ticket.pin_code or "")
     return {
         "ticket_uuid": ticket.ticket_uuid,
-        "pin_code": ticket.pin_code,
+        "public_access_token": token,
         "qr_code_image": qr_base64,
-        "verification_url": f"/ticket/{ticket.ticket_uuid}",
+        "verification_url": f"/ticket/{token}",
         "public_ticket_url": public_url,
     }
 
@@ -425,28 +438,16 @@ def update_ticket_status(
     return ticket
 
 
-@router.post("/{ticket_id}/pay", response_model=TicketOut)
+@router.post("/{ticket_id}/pay")
 def pay_valet_ticket(
     ticket_id: int,
-    payment_method: str = "upi",
     current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
-    db: Session = Depends(get_db)
 ):
-    """Record valet fee settlement."""
-    ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
-    if not ticket:
-        raise HTTPException(status_code=404, detail="Ticket not found.")
-
-    ticket.payment_status = "paid"
-    db.commit()
-    db.refresh(ticket)
-
-    NotificationService.log_activity(
-        db,
-        action="TICKET_PAID",
-        user_id=int(current_user["sub"]),
-        entity_type="valet_ticket",
-        entity_id=ticket.id,
-        details=f"Payment of Rs.{ticket.fee:.2f} completed via {payment_method.upper()} for ticket {ticket.ticket_uuid}.",
+    """
+    Deprecated direct payment click endpoint blocked to prevent unverified payments.
+    Use /api/payments/{ticket_id}/create-order + verify-gateway or /record-desk-settlement.
+    """
+    raise HTTPException(
+        status_code=400,
+        detail="Payments require gateway verification or verified desk POS settlement via /api/payments.",
     )
-    return ticket

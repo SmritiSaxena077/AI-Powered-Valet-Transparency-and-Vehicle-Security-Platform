@@ -86,8 +86,9 @@ class _LiveMapScreenState extends State<LiveMapScreen> {
     try {
       final geofence = await ApiService.getGeofence();
       if (geofence['center'] != null) {
-        _geofenceCenterLat = (geofence['center']['latitude'] as num).toDouble();
-        _geofenceCenterLng = (geofence['center']['longitude'] as num).toDouble();
+        final c = geofence['center'] as Map<String, dynamic>;
+        _geofenceCenterLat = ((c['lat'] ?? c['latitude'] ?? 27.4924) as num).toDouble();
+        _geofenceCenterLng = ((c['lng'] ?? c['longitude'] ?? 77.6737) as num).toDouble();
       }
       if (geofence['radius_meters'] != null) {
         _geofenceRadiusMeters = (geofence['radius_meters'] as num).toDouble();
@@ -273,26 +274,6 @@ class _LiveMapScreenState extends State<LiveMapScreen> {
     }
   }
 
-  Future<void> _triggerSimulation(String scenario) async {
-    try {
-      final res = await ApiService.simulateTracking(widget.ticketId, scenario);
-      final status = res['geofence_status'] ?? scenario.toUpperCase();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('GPS Simulation ($scenario): $status'),
-          backgroundColor: scenario == 'joyride' ? Colors.redAccent : const Color(0xFF06B6D4),
-        ),
-      );
-      await _fetchLatestGps();
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.toString()), backgroundColor: Colors.redAccent),
-      );
-    }
-  }
-
   String _movementStateText() {
     if (_speedKmh > 10.0) return 'Cruising';
     if (_speedKmh > 1.0) return 'Maneuvering';
@@ -326,7 +307,6 @@ class _LiveMapScreenState extends State<LiveMapScreen> {
                 MaterialPageRoute(
                   builder: (_) => VehicleGpsTrackerScreen(
                     initialTicketId: widget.ticketId,
-                    initialTicketUuid: widget.ticketUuid,
                   ),
                 ),
               );
@@ -489,7 +469,7 @@ class _LiveMapScreenState extends State<LiveMapScreen> {
             ),
           ),
 
-          // 4. Bottom Simulation & Action Controls
+          // 4. Bottom Live Telemetry Actions
           Positioned(
             bottom: 18,
             left: 14,
@@ -499,26 +479,33 @@ class _LiveMapScreenState extends State<LiveMapScreen> {
                 Expanded(
                   child: ElevatedButton.icon(
                     style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.redAccent.withValues(alpha: 0.9),
-                      foregroundColor: Colors.white,
+                      backgroundColor: cyan,
+                      foregroundColor: Colors.black,
                       padding: const EdgeInsets.symmetric(vertical: 12),
                     ),
-                    onPressed: () => _triggerSimulation('joyride'),
-                    icon: const Icon(Icons.warning_amber_rounded, size: 16),
-                    label: const Text('Simulate Joyride', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => VehicleGpsTrackerScreen(initialTicketId: widget.ticketId),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.satellite_alt_rounded, size: 16),
+                    label: const Text('Start Real GPS Beacon', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                   ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: ElevatedButton.icon(
                     style: ElevatedButton.styleFrom(
-                      backgroundColor: cyan,
-                      foregroundColor: Colors.black,
+                      backgroundColor: const Color(0xFF1E293B),
+                      foregroundColor: Colors.white,
                       padding: const EdgeInsets.symmetric(vertical: 12),
                     ),
-                    onPressed: () => _triggerSimulation('normal'),
-                    icon: const Icon(Icons.check_circle_outline, size: 16),
-                    label: const Text('Simulate Parking', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                    onPressed: _fetchLatestGps,
+                    icon: const Icon(Icons.refresh_rounded, size: 16),
+                    label: const Text('Refresh Pin', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                   ),
                 ),
               ],

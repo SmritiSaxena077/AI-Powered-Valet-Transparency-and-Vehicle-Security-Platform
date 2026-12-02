@@ -1,25 +1,63 @@
+import hashlib
+import hmac
+import secrets
 from typing import List, Optional
-from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, status
+from datetime import datetime, timedelta, timezone
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
 from app.models.models import (
-    RetrievalRequest, ValetTicket, ValetStaff, HandoverRecord, PredictionResult
+    RetrievalRequest, ValetTicket, ValetStaff, HandoverRecord, PredictionResult, OtpVerification
 )
-from app.schemas.schemas import RetrievalRequestCreate, RetrievalRequestOut, HandoverRequest, HandoverOut
+from app.schemas.schemas import (
+    RetrievalRequestCreate, RetrievalRequestOut, HandoverOut,
+    OtpVerifyHandoverRequest, ManagementFallbackHandoverRequest
+)
+from app.core.config import settings
 from app.core.security import require_roles
-from app.ai_models.retrieval_prediction.retrieval_prediction import RetrievalPredictor
+from app.services.eta_service import estimate_retrieval_eta
+from app.services.messaging_service import MessagingService
 from app.services.notification_service import NotificationService
 
-router = APIRouter(prefix="/api/retrieval", tags=["Vehicle Retrieval Queue & Handover"])
-predictor = RetrievalPredictor()
+router = APIRouter(prefix="/api/retrieval", tags=["Vehicle Retrieval Queue & OTP Handover"])
+
+STAGE_LABELS = {
+    "queued": "Request Received",
+    "locating": "Locating Vehicle",
+    "assigned": "Locating Vehicle",
+    "preparing": "Vehicle Being Retrieved",
+    "fetching": "On The Way To Exit",
+    "on_the_way": "On The Way To Exit",
+    "ready": "Ready At Exit Gate",
+    "delivered": "Handed Over",
+}
 
 
-def _serialize_retrieval(req: RetrievalRequest) -> RetrievalRequestOut:
+def _hash_otp(otp: str, salt: str) -> str:
+    return hashlib.sha256(f"{salt}:{otp}".encode("utf-8")).hexdigest()
+
+
+def _mask_phone(phone: Optional[str]) -> str:
+    digits = "".join(ch for ch in (phone or "") if ch.isdigit())
+    if len(digits) <= 4:
+        return "******"
+    return f"{'*' * (len(digits) - 4)}{digits[-4:]}"
+
+
+def _serialize_retrieval(req: RetrievalRequest, db: Optional[Session] = None) -> RetrievalRequestOut:
     t = req.ticket
     v = t.vehicle if t else None
     s = t.parking_slot if t else None
+    eta = req.estimated_retrieval_mins
+    if db is not None and t and req.status != "delivered":
+        try:
+            eta = estimate_retrieval_eta(db, t)["estimated_mins"]
+            req.estimated_retrieval_mins = eta
+            t.estimated_wait_time_mins = eta
+        except Exception:
+            pass
+
     return RetrievalRequestOut(
         id=req.id,
         ticket_id=req.ticket_id,
@@ -30,7 +68,7 @@ def _serialize_retrieval(req: RetrievalRequest) -> RetrievalRequestOut:
         accepted_at=req.accepted_at,
         ready_at=req.ready_at,
         delivered_at=req.delivered_at,
-        estimated_retrieval_mins=req.estimated_retrieval_mins,
+        estimated_retrieval_mins=eta,
         actual_retrieval_mins=req.actual_retrieval_mins,
         priority_score=req.priority_score,
         priority_level=req.priority_level,
@@ -45,7 +83,7 @@ def _serialize_retrieval(req: RetrievalRequest) -> RetrievalRequestOut:
         slot_number=s.slot_number if s else "Unassigned",
         floor_level=s.floor_level if s else "—",
         zone_code=s.section if s else "—",
-        pin_code=t.pin_code if t else None,
+        pin_code=None,  # Never expose verification secrets on retrieval cards
     )
 
 
@@ -55,230 +93,171 @@ def request_vehicle_retrieval(
     current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
-    """Staff initiates or logs a retrieval request manually if needed."""
+    """Staff initiates a retrieval request manually if customer asks at desk."""
     ticket = db.query(ValetTicket).filter(ValetTicket.id == payload.ticket_id).first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found.")
-
     if ticket.status == "completed":
         raise HTTPException(status_code=400, detail="This ticket has already been completed.")
 
     existing_req = db.query(RetrievalRequest).filter(RetrievalRequest.ticket_id == ticket.id).first()
     if existing_req:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Pickup request already exists (status: {existing_req.status}).",
-        )
+        raise HTTPException(status_code=409, detail=f"Pickup request already exists (status: {existing_req.status}).")
 
-    active_queue = db.query(RetrievalRequest).filter(
-        RetrievalRequest.status.in_(["queued", "assigned", "preparing", "fetching"])
-    ).count()
-
-    slot_dist = ticket.parking_slot.distance_meters if ticket.parking_slot else 45.0
-    floor_level = ticket.parking_slot.floor_level if ticket.parking_slot else "Ground"
-    checkin_t = ticket.check_in_time or ticket.created_at or datetime.now(timezone.utc)
-    if checkin_t.tzinfo is None:
-        checkin_t = checkin_t.replace(tzinfo=timezone.utc)
-    parking_duration_hrs = max(0.2, (datetime.now(timezone.utc) - checkin_t).total_seconds() / 3600.0)
-
-    features = {
-        "hour_of_day": datetime.now().hour,
-        "is_weekend": datetime.now().weekday() >= 5,
-        "vehicle_type": ticket.vehicle.vehicle_type if ticket.vehicle else "Sedan",
-        "slot_distance_meters": slot_dist,
-        "floor_level": floor_level,
-        "active_queue_size": active_queue,
-        "staff_experience_retrievals": 75,
-        "parking_duration_hours": round(parking_duration_hrs, 2),
-    }
-    pred_result = predictor.predict_retrieval_time(features)
-
+    eta_info = estimate_retrieval_eta(db, ticket)
     now = datetime.now(timezone.utc)
     ticket.status = "retrieval_requested"
     ticket.retrieval_requested_time = now
-    ticket.estimated_wait_time_mins = pred_result["predicted_duration_minutes"]
+    ticket.estimated_wait_time_mins = eta_info["estimated_mins"]
+
+    p_level = eta_info["priority_recommendation"]
+    p_score = 1.8 if p_level == "High" else (2.5 if p_level == "Urgent" else 1.0)
 
     retrieval_req = RetrievalRequest(
         ticket_id=ticket.id,
-        customer_id=ticket.customer_id,
         requester_phone=ticket.customer_phone,
         requested_at=now,
-        estimated_retrieval_mins=pred_result["predicted_duration_minutes"],
-        priority_score=pred_result["priority_score"],
-        priority_level=pred_result["priority_recommendation"],
+        estimated_retrieval_mins=eta_info["estimated_mins"],
+        priority_score=p_score,
+        priority_level=p_level,
         status="queued",
         customer_notes=payload.customer_notes,
     )
     db.add(retrieval_req)
-
-    pred_log = PredictionResult(
+    db.add(PredictionResult(
         ticket_id=ticket.id,
-        predicted_duration_minutes=pred_result["predicted_duration_minutes"],
-        baseline_duration_minutes=pred_result["baseline_duration_minutes"],
+        predicted_duration_minutes=eta_info["estimated_mins"],
+        baseline_duration_minutes=eta_info["baseline_mins"],
         mae_margin=1.1,
         confidence_score=0.92,
-        priority_recommendation=pred_result["priority_recommendation"],
-        model_version=pred_result["model_version"],
-    )
-    db.add(pred_log)
+        priority_recommendation=p_level,
+        model_version=eta_info["model_version"],
+    ))
     db.commit()
     db.refresh(retrieval_req)
 
+    plate = ticket.vehicle.license_plate if ticket.vehicle else ticket.ticket_uuid
     NotificationService.log_activity(
         db,
-        action="RETRIEVAL_DISPATCH_QUEUED",
+        action="RETRIEVAL_REQUESTED",
         user_id=int(current_user["sub"]),
         entity_type="retrieval_request",
         entity_id=retrieval_req.id,
-        details=f"Retrieval queued for vehicle {ticket.vehicle.license_plate}.",
+        details=f"Retrieval queued for {plate} (ETA ~{eta_info['estimated_mins']} min).",
     )
-
-    return _serialize_retrieval(retrieval_req)
+    return _serialize_retrieval(retrieval_req, db=db)
 
 
 @router.get("/queue", response_model=List[RetrievalRequestOut])
 def get_retrieval_queue(
+    include_delivered: bool = False,
     current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
-    """Returns active retrieval queue enriched with vehicle plate and slot info."""
-    rows = (
-        db.query(RetrievalRequest)
-        .filter(RetrievalRequest.status.in_(["queued", "assigned", "preparing", "fetching", "ready"]))
-        .order_by(RetrievalRequest.priority_score.desc(), RetrievalRequest.requested_at.asc())
-        .all()
-    )
-    return [_serialize_retrieval(r) for r in rows]
+    """Live incoming retrieval queue for Valet Staff & Management with recalculated dynamic ETAs."""
+    query = db.query(RetrievalRequest)
+    if not include_delivered:
+        query = query.filter(RetrievalRequest.status != "delivered")
+    rows = query.order_by(RetrievalRequest.priority_score.desc(), RetrievalRequest.requested_at.asc()).all()
+    out = [_serialize_retrieval(r, db=db) for r in rows]
+    db.commit()
+    return out
 
 
 @router.put("/{request_id}/status")
 def update_retrieval_status(
     request_id: int,
-    new_status: str,  # preparing (or assigned/fetching), ready, delivered
+    new_status: str,
     staff_id: Optional[int] = None,
     current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
-    """Updates vehicle retrieval stage: Accept/Preparing -> Ready for Pickup."""
+    """
+    Updates vehicle retrieval progress through customer-visible stages:
+    queued -> locating -> preparing -> on_the_way -> ready
+    (Completed handover is intentionally blocked here and MUST go through OTP verification.)
+    """
     req = db.query(RetrievalRequest).filter(RetrievalRequest.id == request_id).first()
     if not req:
         raise HTTPException(status_code=404, detail="Retrieval request not found.")
 
     target = new_status.lower().strip()
+    if target == "delivered":
+        raise HTTPException(
+            status_code=400,
+            detail="Handover requires OTP verification. Use Initiate Handover -> Verify OTP.",
+        )
+
     now = datetime.now(timezone.utc)
     user_id = int(current_user["sub"])
-
     if not staff_id:
         sp = db.query(ValetStaff).filter(ValetStaff.user_id == user_id).first()
         if sp:
             staff_id = sp.id
-
     if staff_id:
         req.assigned_staff_id = staff_id
 
     ticket = req.ticket
-    if target in ("assigned", "fetching", "preparing"):
+    if target == "locating":
+        req.status = "locating"
+        req.accepted_at = req.accepted_at or now
+        ticket.status = "in_retrieval"
+        ticket.preparing_at = ticket.preparing_at or now
+        action_name = "RETRIEVAL_LOCATING"
+    elif target in ("assigned", "preparing"):
         req.status = "preparing"
         req.accepted_at = req.accepted_at or now
         ticket.status = "in_retrieval"
         ticket.preparing_at = ticket.preparing_at or now
         action_name = "RETRIEVAL_PREPARING"
+    elif target in ("fetching", "on_the_way"):
+        req.status = "on_the_way"
+        req.accepted_at = req.accepted_at or now
+        ticket.status = "in_retrieval"
+        action_name = "RETRIEVAL_ON_THE_WAY"
     elif target == "ready":
         req.status = "ready"
         req.ready_at = now
         ticket.status = "ready_for_pickup"
         ticket.ready_at = now
         action_name = "VEHICLE_READY_FOR_PICKUP"
-    elif target == "delivered":
-        req.status = "delivered"
-        req.delivered_at = now
-        ticket.status = "completed"
-        ticket.check_out_time = now
-        if ticket.parking_slot:
-            ticket.parking_slot.status = "available"
-        req_time = req.requested_at.replace(tzinfo=timezone.utc) if req.requested_at.tzinfo is None else req.requested_at
-        req.actual_retrieval_mins = round((now - req_time).total_seconds() / 60.0, 1)
-        action_name = "VEHICLE_HANDED_OVER"
     else:
         raise HTTPException(status_code=400, detail=f"Unsupported status '{new_status}'.")
 
+    eta_info = estimate_retrieval_eta(db, ticket)
+    req.estimated_retrieval_mins = 0.0 if target == "ready" else eta_info["estimated_mins"]
+    ticket.estimated_wait_time_mins = req.estimated_retrieval_mins
     db.commit()
+
     NotificationService.log_activity(
         db,
         action=action_name,
         user_id=user_id,
         entity_type="valet_ticket",
         entity_id=ticket.id,
-        details=f"Ticket {ticket.ticket_uuid} updated to {req.status}.",
+        details=f"Ticket {ticket.ticket_uuid} updated to {STAGE_LABELS.get(req.status, req.status)}.",
     )
-    return {"message": f"Retrieval status updated to {req.status}.", "status": req.status, "ticket_status": ticket.status}
+    return {
+        "message": f"Status updated to {STAGE_LABELS.get(req.status, req.status)}.",
+        "status": req.status,
+        "ticket_status": ticket.status,
+        "estimated_retrieval_mins": req.estimated_retrieval_mins,
+    }
 
 
-@router.post("/{request_id}/handover", response_model=HandoverOut)
-def verify_and_complete_handover(
-    request_id: int,
-    payload: HandoverRequest,
-    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
-    db: Session = Depends(get_db)
-):
-    """
-    Verifies customer PIN, last 4 phone digits, or ticket QR UUID before handover,
-    marks vehicle as Handed Over, automatically releases the parking slot, and saves HandoverRecord.
-    """
-    req = db.query(RetrievalRequest).filter(RetrievalRequest.id == request_id).first()
-    if not req:
-        raise HTTPException(status_code=404, detail="Retrieval request not found.")
-    return _perform_verified_handover(req.ticket, req, payload, current_user, db)
-
-
-@router.post("/ticket/{ticket_id}/handover", response_model=HandoverOut)
-def direct_ticket_handover(
-    ticket_id: int,
-    payload: HandoverRequest,
-    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
-    db: Session = Depends(get_db)
-):
-    """Allows verified handover directly from a parked/ready ticket even if walk-in customer arrived at desk directly."""
-    ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
-    if not ticket:
-        raise HTTPException(status_code=404, detail="Ticket not found.")
-    req = db.query(RetrievalRequest).filter(RetrievalRequest.ticket_id == ticket.id).first()
-    return _perform_verified_handover(ticket, req, payload, current_user, db)
-
-
-def _perform_verified_handover(
+def _finalize_verified_handover(
+    db: Session,
     ticket: ValetTicket,
     req: Optional[RetrievalRequest],
-    payload: HandoverRequest,
-    current_user: dict,
-    db: Session,
+    user_id: int,
+    method: str,
+    otp_record: Optional[OtpVerification],
+    notes: Optional[str],
 ) -> HandoverRecord:
     if ticket.status == "completed" and ticket.handover_record:
         raise HTTPException(status_code=400, detail="Vehicle has already been handed over.")
 
-    method = (payload.verification_method or "pin").lower().strip()
-    code = (payload.verified_code or "").strip()
-
-    if not code:
-        raise HTTPException(status_code=400, detail="Verification code is required before handover.")
-
-    verified = False
-    if method == "pin":
-        verified = code == (ticket.pin_code or "")
-    elif method == "phone_last4":
-        digits = "".join(c for c in (ticket.customer_phone or "") if c.isdigit())
-        verified = len(digits) >= 4 and code == digits[-4:]
-    elif method == "qr":
-        verified = code.upper() in (ticket.ticket_uuid.upper(), (ticket.qr_code_token or "").upper())
-
-    if not verified:
-        raise HTTPException(
-            status_code=400,
-            detail="Verification failed! PIN / code does not match customer's digital ticket.",
-        )
-
     now = datetime.now(timezone.utc)
-    user_id = int(current_user["sub"])
     staff_prof = db.query(ValetStaff).filter(ValetStaff.user_id == user_id).first()
 
     released_slot_num = None
@@ -288,7 +267,7 @@ def _perform_verified_handover(
 
     ticket.status = "completed"
     ticket.check_out_time = now
-    ticket.payment_status = "paid"
+    ticket.handover_otp_verified = True
 
     if req:
         req.status = "delivered"
@@ -311,13 +290,15 @@ def _perform_verified_handover(
         customer_phone=ticket.customer_phone,
         staff_id=staff_prof.id if staff_prof else ticket.staff_id,
         verified_by_user_id=user_id,
+        otp_id=otp_record.id if otp_record else None,
         verification_method=method,
-        verified_code=code,
+        verified_code="OTP-VERIFIED" if method == "otp" else "MGMT-FALLBACK",
         released_slot_number=released_slot_num,
         checkin_time=checkin_t,
+        otp_verified_at=now,
         handover_time=now,
         total_duration_minutes=total_mins,
-        notes=payload.notes or f"Verified via {method.upper()} and handed over.",
+        notes=notes or f"Verified via {method.upper()} and handed over cleanly.",
         created_at=now,
     )
     db.add(handover)
@@ -331,6 +312,229 @@ def _perform_verified_handover(
         user_id=user_id,
         entity_type="handover_record",
         entity_id=handover.id,
-        details=f"Verified & handed over {plate} ({ticket.ticket_uuid}). Slot {released_slot_num or 'N/A'} released.",
+        details=f"Verified via {method} & handed over {plate} ({ticket.ticket_uuid}). Slot {released_slot_num or 'N/A'} released.",
     )
     return handover
+
+
+@router.post("/ticket/{ticket_id}/initiate-handover")
+def initiate_handover_otp(
+    ticket_id: int,
+    channel: str = Query("sms", pattern="^(sms|whatsapp)$"),
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """
+    Step 4-6 of Handover Security:
+    Generates a cryptographically random 6-digit OTP, stores ONLY its SHA-256 salted hash
+    with expiry and attempt limits, and dispatches it to the customer's registered phone.
+    NEVER returns the plaintext OTP in the staff API response.
+    """
+    ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found.")
+    if ticket.status == "completed":
+        raise HTTPException(status_code=400, detail="Vehicle has already been handed over.")
+    if not ticket.customer_phone:
+        raise HTTPException(status_code=400, detail="Customer phone number missing; use Management fallback if verified in person.")
+
+    # Expire any prior unused OTPs for this ticket (prevents replay/confusion)
+    for old_otp in (
+        db.query(OtpVerification)
+        .filter(OtpVerification.ticket_id == ticket.id, OtpVerification.status == "active")
+        .all()
+    ):
+        old_otp.status = "expired"
+
+    otp_code = f"{secrets.randbelow(900000) + 100000}"
+    salt = secrets.token_hex(16)
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(minutes=settings.OTP_EXPIRY_MINUTES)
+
+    req = db.query(RetrievalRequest).filter(RetrievalRequest.ticket_id == ticket.id).first()
+    msg_res = MessagingService.send_otp_message(
+        db, ticket, otp_code, channel=channel, user_id=int(current_user["sub"])
+    )
+
+    otp_row = OtpVerification(
+        ticket_id=ticket.id,
+        retrieval_request_id=req.id if req else None,
+        otp_hash=_hash_otp(otp_code, salt),
+        salt=salt,
+        expires_at=expires_at,
+        attempts_count=0,
+        max_attempts=settings.OTP_MAX_ATTEMPTS,
+        status="active",
+        delivery_channel=channel,
+        delivery_status=msg_res["delivery_status"],
+        created_at=now,
+    )
+    db.add(otp_row)
+    db.commit()
+    db.refresh(otp_row)
+
+    return {
+        "otp_request_id": otp_row.id,
+        "ticket_id": ticket.id,
+        "ticket_uuid": ticket.ticket_uuid,
+        "masked_phone": _mask_phone(ticket.customer_phone),
+        "delivery_channel": channel,
+        "delivery_status": msg_res["delivery_status"],
+        "sms_configured": msg_res["configured"],
+        "expires_at": expires_at.isoformat(),
+        "max_attempts": otp_row.max_attempts,
+        "message": (
+            f"Security OTP sent to {_mask_phone(ticket.customer_phone)}. Ask customer for the 6-digit OTP."
+            if msg_res["delivery_status"] == "sent"
+            else (
+                "SMS/WhatsApp delivery gateway is not configured or failed. "
+                "Handover remains blocked unless Management approves a logged fallback procedure."
+            )
+        ),
+    }
+
+
+@router.post("/ticket/{ticket_id}/verify-handover", response_model=HandoverOut)
+def verify_otp_and_handover(
+    ticket_id: int,
+    payload: OtpVerifyHandoverRequest,
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """
+    Validates backend OTP hash, expiry, and retry limit before releasing keys & slot.
+    Blocks handover on invalid, expired, locked, or already-used OTPs.
+    """
+    ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found.")
+    if ticket.status == "completed" and ticket.handover_record:
+        raise HTTPException(status_code=400, detail="Vehicle has already been handed over.")
+
+    otp_row = (
+        db.query(OtpVerification)
+        .filter(OtpVerification.ticket_id == ticket.id, OtpVerification.status == "active")
+        .order_by(OtpVerification.created_at.desc())
+        .first()
+    )
+    if not otp_row:
+        raise HTTPException(
+            status_code=400,
+            detail="No active handover OTP found. Click 'Initiate Handover' first.",
+        )
+
+    now = datetime.now(timezone.utc)
+    exp = otp_row.expires_at.replace(tzinfo=timezone.utc) if otp_row.expires_at.tzinfo is None else otp_row.expires_at
+    if now > exp:
+        otp_row.status = "expired"
+        db.commit()
+        raise HTTPException(status_code=400, detail="OTP has expired. Please initiate a fresh OTP.")
+
+    if otp_row.attempts_count >= otp_row.max_attempts:
+        otp_row.status = "locked"
+        db.commit()
+        raise HTTPException(status_code=429, detail="Too many failed OTP attempts. OTP locked — re-initiate or contact Management.")
+
+    submitted_hash = _hash_otp(payload.otp_code.strip(), otp_row.salt)
+    if not hmac.compare_digest(submitted_hash, otp_row.otp_hash):
+        otp_row.attempts_count += 1
+        remaining = max(0, otp_row.max_attempts - otp_row.attempts_count)
+        if remaining == 0:
+            otp_row.status = "locked"
+        db.commit()
+        NotificationService.log_activity(
+            db,
+            action="HANDOVER_OTP_FAILED",
+            user_id=int(current_user["sub"]),
+            entity_type="valet_ticket",
+            entity_id=ticket.id,
+            details=f"Invalid handover OTP attempt on {ticket.ticket_uuid} (remaining={remaining}).",
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid OTP. Handover remains blocked ({remaining} attempt(s) remaining).",
+        )
+
+    otp_row.status = "verified"
+    otp_row.verified_by_user_id = int(current_user["sub"])
+    otp_row.verified_at = now
+    db.commit()
+
+    req = db.query(RetrievalRequest).filter(RetrievalRequest.ticket_id == ticket.id).first()
+    return _finalize_verified_handover(
+        db=db,
+        ticket=ticket,
+        req=req,
+        user_id=int(current_user["sub"]),
+        method="otp",
+        otp_record=otp_row,
+        notes=payload.notes,
+    )
+
+
+@router.post("/ticket/{ticket_id}/management-fallback-otp", response_model=HandoverOut)
+def management_fallback_handover(
+    ticket_id: int,
+    payload: ManagementFallbackHandoverRequest,
+    current_user: dict = Depends(require_roles(["admin"])),
+    db: Session = Depends(get_db)
+):
+    """
+    Management-only secure fallback when SMS OTP delivery fails, requiring an audited reason.
+    """
+    ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found.")
+
+    now = datetime.now(timezone.utc)
+    admin_id = int(current_user["sub"])
+    otp_row = (
+        db.query(OtpVerification)
+        .filter(OtpVerification.ticket_id == ticket.id)
+        .order_by(OtpVerification.created_at.desc())
+        .first()
+    )
+    if not otp_row:
+        otp_row = OtpVerification(
+            ticket_id=ticket.id,
+            otp_hash="MANAGEMENT_FALLBACK",
+            salt="none",
+            expires_at=now,
+            status="fallback_used",
+            delivery_channel="management_override",
+            delivery_status="fallback_approved",
+            fallback_approved_by=admin_id,
+            fallback_reason=payload.reason.strip(),
+            verified_by_user_id=admin_id,
+            verified_at=now,
+            created_at=now,
+        )
+        db.add(otp_row)
+    else:
+        otp_row.status = "fallback_used"
+        otp_row.fallback_approved_by = admin_id
+        otp_row.fallback_reason = payload.reason.strip()
+        otp_row.verified_by_user_id = admin_id
+        otp_row.verified_at = now
+    db.commit()
+    db.refresh(otp_row)
+
+    NotificationService.log_activity(
+        db,
+        action="HANDOVER_MANAGEMENT_FALLBACK",
+        user_id=admin_id,
+        entity_type="valet_ticket",
+        entity_id=ticket.id,
+        details=f"Super Admin approved OTP handover fallback for {ticket.ticket_uuid}. Reason: {payload.reason.strip()}",
+    )
+
+    req = db.query(RetrievalRequest).filter(RetrievalRequest.ticket_id == ticket.id).first()
+    return _finalize_verified_handover(
+        db=db,
+        ticket=ticket,
+        req=req,
+        user_id=admin_id,
+        method="management_fallback",
+        otp_record=otp_row,
+        notes=f"Management Fallback: {payload.reason.strip()}. {payload.notes or ''}".strip(),
+    )

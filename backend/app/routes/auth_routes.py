@@ -73,7 +73,15 @@ def register_user(
             detail="An account with this email already exists.",
         )
 
-    assigned_role = payload.role if payload.role in ["valet_staff", "admin"] else "valet_staff"
+    assigned_role = "valet_staff"
+    if payload.role and payload.role.lower().strip() == "admin":
+        existing_admin = db.query(User).filter(User.role == "admin").first()
+        if existing_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only one authorized Super Admin account is permitted for the Management Portal.",
+            )
+        assigned_role = "admin"
 
     # Provision in Supabase Auth if configured
     SupabaseAuthService.provision_supabase_user(

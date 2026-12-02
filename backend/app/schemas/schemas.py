@@ -104,11 +104,18 @@ class StaffCreateAdmin(BaseModel):
     phone_number: Optional[str] = None
     employee_code: Optional[str] = None
     shift_status: Optional[str] = "active"
+    department: Optional[str] = "Valet Operations"
+    salary_inr: Optional[float] = None
+    private_notes: Optional[str] = None
 
 
 class StaffUpdateAdmin(BaseModel):
+    full_name: Optional[str] = None
     shift_status: Optional[str] = None
     phone_number: Optional[str] = None
+    department: Optional[str] = None
+    salary_inr: Optional[float] = None
+    private_notes: Optional[str] = None
     is_active: Optional[bool] = None
 
 
@@ -118,6 +125,9 @@ class StaffOut(BaseModel):
     employee_code: str
     phone_number: Optional[str] = None
     shift_status: str
+    department: Optional[str] = "Valet Operations"
+    salary_inr: Optional[float] = None
+    private_notes: Optional[str] = None
     total_retrievals: int
     rating: float
     user: Optional[UserOut] = None
@@ -126,12 +136,36 @@ class StaffOut(BaseModel):
         from_attributes = True
 
 
-# ----------------- PARKING ZONE & SLOT SCHEMAS -----------------
-class ZoneCreate(BaseModel):
-    code: str
+# ----------------- PARKING ZONE, FLOOR & SLOT SCHEMAS -----------------
+class FloorCreate(BaseModel):
     name: str
+    floor_order: Optional[int] = 0
+    description: Optional[str] = None
+
+
+class FloorOut(BaseModel):
+    id: int
+    name: str
+    floor_order: int
+    description: Optional[str] = None
+    is_active: bool
+
+    class Config:
+        from_attributes = True
+
+
+class ZoneCreate(BaseModel):
+    code: str = Field(..., min_length=1, max_length=20)
+    name: str = Field(..., min_length=2, max_length=100)
     floor_level: str = "Ground"
     description: Optional[str] = None
+
+
+class ZoneUpdate(BaseModel):
+    name: Optional[str] = None
+    floor_level: Optional[str] = None
+    description: Optional[str] = None
+    is_active: Optional[bool] = None
 
 
 class ZoneOut(BaseModel):
@@ -268,6 +302,7 @@ class RetrievalSummaryOut(BaseModel):
 class TicketOut(BaseModel):
     id: int
     ticket_uuid: str
+    public_access_token: Optional[str] = None
     customer_id: Optional[int] = None
     walkin_customer_id: Optional[int] = None
     customer_name: Optional[str] = None
@@ -285,9 +320,14 @@ class TicketOut(BaseModel):
     qr_code_token: Optional[str] = None
     pin_code: Optional[str] = None
     estimated_wait_time_mins: Optional[float] = None
+    base_fee: Optional[float] = 100.0
+    tax_amount: Optional[float] = 18.0
     fee: float
     payment_status: str
     ticket_delivery_status: Optional[str] = "pending"
+    handover_otp_verified: Optional[bool] = False
+    customer_rating: Optional[int] = None
+    customer_feedback: Optional[str] = None
     notes: Optional[str] = None
     created_at: datetime
     vehicle: Optional[VehicleOut] = None
@@ -339,7 +379,9 @@ class GpsLogCreate(BaseModel):
     longitude: float
     speed_kmh: Optional[float] = 0.0
     heading: Optional[float] = 0.0
-    is_simulated: Optional[bool] = True
+    accuracy_meters: Optional[float] = None
+    is_simulated: Optional[bool] = False
+    source: Optional[str] = "android_gps"
 
 
 class GpsLogOut(BaseModel):
@@ -350,8 +392,13 @@ class GpsLogOut(BaseModel):
     longitude: float
     speed_kmh: float
     heading: float
+    accuracy_meters: Optional[float] = None
+    distance_from_hub_meters: Optional[float] = None
+    distance_delta_meters: Optional[float] = None
+    is_moving: Optional[bool] = False
     is_in_geofence: bool
     is_simulated: bool
+    source: Optional[str] = "android_gps"
     recorded_at: datetime
 
     class Config:
@@ -379,6 +426,10 @@ class AlertOut(BaseModel):
     severity: str
     title: str
     description: str
+    last_latitude: Optional[float] = None
+    last_longitude: Optional[float] = None
+    speed_kmh: Optional[float] = None
+    distance_travelled_meters: Optional[float] = None
     status: str
     resolved_by: Optional[str] = None
     resolved_at: Optional[datetime] = None
@@ -446,14 +497,53 @@ class DashboardKPIs(BaseModel):
     currently_parked: int
     available_slots: int
     occupied_slots: int
+    maintenance_slots: int = 0
     total_slots: int
+    active_total_slots: int = 0
     occupancy_rate: float
     pending_pickup_requests: int
     completed_handovers: int
+    total_revenue: float = 0.0
+    avg_stay_duration_mins: float = 0.0
+    avg_retrieval_time_mins: float
     active_alerts: int
     total_staff: int
-    avg_retrieval_time_mins: float
+    active_staff: int = 0
     new_damages_count: int
+
+
+# ----------------- OTP, PAYMENT & ALERT SCHEMAS -----------------
+class OtpVerifyHandoverRequest(BaseModel):
+    otp_code: str = Field(..., min_length=4, max_length=10)
+    notes: Optional[str] = None
+
+
+class ManagementFallbackHandoverRequest(BaseModel):
+    reason: str = Field(..., min_length=5)
+    notes: Optional[str] = None
+
+
+class DeskSettlementRequest(BaseModel):
+    payment_method: str = "upi_terminal"  # upi_terminal, cash_desk, card_pos
+    reference_id: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class GatewayVerifyRequest(BaseModel):
+    provider: str  # razorpay, stripe
+    order_id: str
+    payment_id: str
+    signature: str
+
+
+class SecurityThresholdUpdate(BaseModel):
+    geofence_center_lat: Optional[float] = None
+    geofence_center_lng: Optional[float] = None
+    geofence_radius_meters: Optional[float] = None
+    speed_limit_kmh: Optional[float] = None
+    parked_drift_threshold_meters: Optional[float] = None
+    max_excursion_meters: Optional[float] = None
+    gps_disconnect_timeout_seconds: Optional[int] = None
 
 
 class ActivityLogOut(BaseModel):

@@ -1,4 +1,5 @@
 import uuid
+import secrets
 from datetime import datetime
 from sqlalchemy import (
     Column, Integer, String, Float, Boolean, DateTime,
@@ -16,7 +17,8 @@ class User(Base):
     hashed_password = Column(String(255), nullable=False)
     full_name = Column(String(150), nullable=False)
     phone = Column(String(30), nullable=True)
-    role = Column(String(30), default="valet_staff", nullable=False)  # valet_staff, admin (legacy: customer)
+    role = Column(String(30), default="valet_staff", nullable=False)  # valet_staff, admin
+    is_super_admin = Column(Boolean, default=False)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -78,8 +80,11 @@ class ValetStaff(Base):
     employee_code = Column(String(50), unique=True, index=True, nullable=False)
     phone_number = Column(String(30), nullable=True)
     shift_status = Column(String(30), default="active")  # active, on_break, off_duty
+    department = Column(String(60), default="Valet Operations")
+    salary_inr = Column(Float, nullable=True)
+    private_notes = Column(Text, nullable=True)
     total_retrievals = Column(Integer, default=0)
-    rating = Column(Float, default=4.9)
+    rating = Column(Float, default=5.0)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # Relationships
@@ -102,12 +107,27 @@ class ParkingZone(Base):
     slots = relationship("ParkingSlot", back_populates="zone")
 
 
+class ParkingFloor(Base):
+    __tablename__ = "parking_floors"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(50), unique=True, index=True, nullable=False)  # Ground, Basement 1, etc.
+    floor_order = Column(Integer, default=0)
+    description = Column(Text, nullable=True)
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    # Relationships
+    slots = relationship("ParkingSlot", back_populates="floor")
+
+
 class ParkingSlot(Base):
     __tablename__ = "parking_slots"
 
     id = Column(Integer, primary_key=True, index=True)
     slot_number = Column(String(30), unique=True, index=True, nullable=False)
     zone_id = Column(Integer, ForeignKey("parking_zones.id", ondelete="SET NULL"), nullable=True)
+    floor_id = Column(Integer, ForeignKey("parking_floors.id", ondelete="SET NULL"), nullable=True)
     section = Column(String(30), default="A")  # Zone A, B, VIP, EV
     floor_level = Column(String(30), default="Ground")  # Ground, Basement 1, Basement 2
     slot_type = Column(String(30), default="Standard")  # Standard, VIP, EV, Oversized
@@ -117,6 +137,7 @@ class ParkingSlot(Base):
 
     # Relationships
     zone = relationship("ParkingZone", back_populates="slots")
+    floor = relationship("ParkingFloor", back_populates="slots")
     tickets = relationship("ValetTicket", back_populates="parking_slot")
 
 
@@ -125,6 +146,7 @@ class ValetTicket(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     ticket_uuid = Column(String(64), unique=True, index=True, default=lambda: str(uuid.uuid4()))
+    public_access_token = Column(String(128), unique=True, index=True, default=lambda: secrets.token_urlsafe(24))
     customer_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     walkin_customer_id = Column(Integer, ForeignKey("customers.id", ondelete="SET NULL"), nullable=True)
     customer_name = Column(String(150), nullable=True)
@@ -133,7 +155,7 @@ class ValetTicket(Base):
     staff_id = Column(Integer, ForeignKey("valet_staff.id", ondelete="SET NULL"), nullable=True)
     slot_id = Column(Integer, ForeignKey("parking_slots.id", ondelete="SET NULL"), nullable=True)
 
-    # Status: checked_in -> parked -> retrieval_requested -> in_retrieval (preparing) -> ready_for_pickup -> completed (handed_over)
+    # Status: checked_in -> parked -> retrieval_requested -> in_retrieval (preparing/locating/on_the_way) -> ready_for_pickup -> completed
     status = Column(String(30), default="parked", index=True, nullable=False)
 
     check_in_time = Column(DateTime, nullable=True)
@@ -146,9 +168,14 @@ class ValetTicket(Base):
     qr_code_token = Column(String(128), unique=True, nullable=True)
     pin_code = Column(String(10), default="1234")
     estimated_wait_time_mins = Column(Float, default=8.0)
-    fee = Column(Float, default=25.0)
-    payment_status = Column(String(20), default="unpaid")
+    base_fee = Column(Float, default=100.0)
+    tax_amount = Column(Float, default=18.0)
+    fee = Column(Float, default=118.0)
+    payment_status = Column(String(20), default="pending")  # pending, paid, failed, refunded
     ticket_delivery_status = Column(String(30), default="pending")
+    handover_otp_verified = Column(Boolean, default=False)
+    customer_rating = Column(Integer, nullable=True)
+    customer_feedback = Column(Text, nullable=True)
     notes = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -166,6 +193,8 @@ class ValetTicket(Base):
     handover_record = relationship("HandoverRecord", back_populates="ticket", uselist=False, cascade="all, delete-orphan")
     message_logs = relationship("MessageDeliveryLog", back_populates="ticket", cascade="all, delete-orphan")
     predictions = relationship("PredictionResult", back_populates="ticket", cascade="all, delete-orphan")
+    payments = relationship("Payment", back_populates="ticket", cascade="all, delete-orphan")
+    otp_verifications = relationship("OtpVerification", back_populates="ticket", cascade="all, delete-orphan")
 
 
 class VehicleImage(Base):
@@ -173,10 +202,12 @@ class VehicleImage(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="CASCADE"), nullable=False)
-    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=True)
-    phase = Column(String(20), default="check_in", nullable=False)  # check_in, check_out
-    angle = Column(String(20), default="front", nullable=False)     # front, rear, left, right, interior
-    file_path = Column(String(255), nullable=False)
+    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=False)
+    phase = Column(String(30), default="before_parking", nullable=False)  # before_parking / check_in, after_handover / check_out
+    angle = Column(String(30), default="front", nullable=False)     # front, rear, left, right, interior, damage
+    file_path = Column(String(500), nullable=False)
+    storage_backend = Column(String(30), default="local")
+    damage_notes = Column(Text, nullable=True)
     uploaded_at = Column(DateTime, default=datetime.utcnow)
 
     # Relationships
@@ -212,14 +243,19 @@ class GpsTracking(Base):
     __tablename__ = "gps_tracking"
 
     id = Column(Integer, primary_key=True, index=True)
-    ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="CASCADE"), nullable=False)
-    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=False)
+    ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=False, index=True)
     latitude = Column(Float, nullable=False)
     longitude = Column(Float, nullable=False)
     speed_kmh = Column(Float, default=0.0)
     heading = Column(Float, default=0.0)
+    accuracy_meters = Column(Float, nullable=True)
+    distance_from_hub_meters = Column(Float, nullable=True)
+    distance_delta_meters = Column(Float, nullable=True)
+    is_moving = Column(Boolean, default=False)
     is_in_geofence = Column(Boolean, default=True)
-    is_simulated = Column(Boolean, default=True)
+    is_simulated = Column(Boolean, default=False)
+    source = Column(String(30), default="android_gps")
     recorded_at = Column(DateTime, default=datetime.utcnow, index=True)
 
     # Relationships
@@ -231,13 +267,17 @@ class SecurityAlert(Base):
     __tablename__ = "security_alerts"
 
     id = Column(Integer, primary_key=True, index=True)
-    ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="CASCADE"), nullable=True)
-    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=True)
+    ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="CASCADE"), nullable=True, index=True)
+    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=True, index=True)
     alert_type = Column(String(50), nullable=False)
-    severity = Column(String(20), default="medium")
+    severity = Column(String(20), default="warning")  # normal, warning, critical
     title = Column(String(150), nullable=False)
     description = Column(Text, nullable=False)
-    status = Column(String(20), default="active", index=True)
+    last_latitude = Column(Float, nullable=True)
+    last_longitude = Column(Float, nullable=True)
+    speed_kmh = Column(Float, nullable=True)
+    distance_travelled_meters = Column(Float, nullable=True)
+    status = Column(String(20), default="warning", index=True)  # normal, warning, critical, resolved
     resolved_by = Column(String(100), nullable=True)
     resolved_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
@@ -280,10 +320,12 @@ class HandoverRecord(Base):
     customer_phone = Column(String(30), nullable=True)
     staff_id = Column(Integer, ForeignKey("valet_staff.id", ondelete="SET NULL"), nullable=True)
     verified_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
-    verification_method = Column(String(30), default="pin")  # pin, qr, phone_last4
-    verified_code = Column(String(30), nullable=True)
+    otp_id = Column(Integer, ForeignKey("otp_verifications.id", ondelete="SET NULL"), nullable=True)
+    verification_method = Column(String(30), default="otp")  # otp, management_fallback
+    verified_code = Column(String(60), nullable=True)
     released_slot_number = Column(String(30), nullable=True)
     checkin_time = Column(DateTime, nullable=True)
+    otp_verified_at = Column(DateTime, nullable=True)
     handover_time = Column(DateTime, default=datetime.utcnow)
     total_duration_minutes = Column(Float, default=0.0)
     notes = Column(Text, nullable=True)
@@ -291,6 +333,97 @@ class HandoverRecord(Base):
 
     # Relationships
     ticket = relationship("ValetTicket", back_populates="handover_record")
+
+
+class Payment(Base):
+    __tablename__ = "payments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    receipt_number = Column(String(64), unique=True, index=True, nullable=False)
+    amount = Column(Float, nullable=False)
+    tax_amount = Column(Float, default=0.0)
+    total_amount = Column(Float, nullable=False)
+    currency = Column(String(10), default="INR")
+    payment_method = Column(String(30), default="pending")  # razorpay, stripe, upi_terminal, cash_desk
+    payment_status = Column(String(20), default="pending", index=True)  # pending, paid, failed, refunded
+    provider = Column(String(30), default="unconfigured")
+    provider_order_id = Column(String(128), nullable=True, index=True)
+    provider_payment_id = Column(String(128), nullable=True)
+    provider_signature = Column(String(256), nullable=True)
+    gateway_verified = Column(Boolean, default=False)
+    verified_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    notes = Column(Text, nullable=True)
+    paid_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    # Relationships
+    ticket = relationship("ValetTicket", back_populates="payments")
+
+
+class OtpVerification(Base):
+    __tablename__ = "otp_verifications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    retrieval_request_id = Column(Integer, ForeignKey("retrieval_requests.id", ondelete="SET NULL"), nullable=True)
+    otp_hash = Column(String(128), nullable=False)
+    salt = Column(String(64), nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    attempts_count = Column(Integer, default=0)
+    max_attempts = Column(Integer, default=5)
+    status = Column(String(20), default="active", index=True)  # active, verified, expired, locked, fallback_used
+    delivery_channel = Column(String(20), default="sms")
+    delivery_status = Column(String(30), default="pending")
+    fallback_approved_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    fallback_reason = Column(Text, nullable=True)
+    verified_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    verified_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    # Relationships
+    ticket = relationship("ValetTicket", back_populates="otp_verifications")
+
+
+class GpsDevice(Base):
+    __tablename__ = "gps_devices"
+
+    id = Column(Integer, primary_key=True, index=True)
+    device_id = Column(String(50), unique=True, index=True, nullable=False)
+    device_name = Column(String(100), nullable=False)
+    status = Column(String(20), default="available")  # available, assigned
+    assigned_ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="SET NULL"), nullable=True)
+    assigned_vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="SET NULL"), nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+    last_latitude = Column(Float, nullable=True)
+    last_longitude = Column(Float, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class SecuritySetting(Base):
+    __tablename__ = "security_settings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    geofence_center_lat = Column(Float, default=27.4924)
+    geofence_center_lng = Column(Float, default=77.6737)
+    geofence_radius_meters = Column(Float, default=400.0)
+    speed_limit_kmh = Column(Float, default=35.0)
+    parked_drift_threshold_meters = Column(Float, default=35.0)
+    max_excursion_meters = Column(Float, default=800.0)
+    gps_disconnect_timeout_seconds = Column(Integer, default=180)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ArchivedDemoBackup(Base):
+    __tablename__ = "archived_demo_backups"
+
+    id = Column(Integer, primary_key=True, index=True)
+    backup_tag = Column(String(100), nullable=False, index=True)
+    table_name = Column(String(60), nullable=False)
+    record_count = Column(Integer, default=0)
+    payload_json = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class MessageDeliveryLog(Base):
