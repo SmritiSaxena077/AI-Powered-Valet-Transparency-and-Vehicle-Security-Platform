@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/api_config.dart';
@@ -409,112 +408,16 @@ class _LoginScreenState extends State<LoginScreen> {
                     ),
                     const SizedBox(height: 18),
 
-                    // Quick Demo Buttons strictly in debug/development mode only
-                    if (kDebugMode) ...[
-                      Card(
-                        child: Padding(
-                          padding: const EdgeInsets.all(16),
-                          child: Column(
-                            children: [
-                              const Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Icon(Icons.flash_on_rounded, size: 16, color: AppTheme.amberWarning),
-                                  SizedBox(width: 6),
-                                  Text(
-                                    'Debug Quick Role Access',
-                                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 12),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: _RoleLoginButton(
-                                      label: 'Valet Staff',
-                                      subtitle: 'Debug Staff Login',
-                                      icon: Icons.directions_car_rounded,
-                                      color: AppTheme.skyBlue,
-                                      onTap: loading ? null : () => _submit('staff@valetai.com', 'staff123'),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: _RoleLoginButton(
-                                      label: 'Management',
-                                      subtitle: 'Debug Admin Login',
-                                      icon: Icons.admin_panel_settings_rounded,
-                                      color: AppTheme.emeraldGreen,
-                                      onTap: loading ? null : () => _submit('admin@valetai.com', 'admin123'),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 14),
                     Text(
-                      'Authorized Staff & Management sign in here. Vehicle GPS Beacon requires active staff authentication. Customers receive web tickets via SMS/WhatsApp.',
+                      'Strictly for authorized Valet Staff & single Management Head. Customers receive digital ticket links via SMS/WhatsApp without installing any app.',
                       textAlign: TextAlign.center,
-                      style: TextStyle(fontSize: 11, color: AppTheme.mutedCol(context)),
+                      style: TextStyle(fontSize: 11.5, color: AppTheme.mutedCol(context)),
                     ),
                   ],
                 ),
               ),
             ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _RoleLoginButton extends StatelessWidget {
-  final String label;
-  final String subtitle;
-  final IconData icon;
-  final Color color;
-  final VoidCallback? onTap;
-
-  const _RoleLoginButton({
-    required this.label,
-    required this.subtitle,
-    required this.icon,
-    required this.color,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: color.withValues(alpha: 0.12),
-      borderRadius: BorderRadius.circular(14),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 10),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: color.withValues(alpha: 0.35)),
-          ),
-          child: Column(
-            children: [
-              Icon(icon, size: 22, color: color),
-              const SizedBox(height: 5),
-              Text(
-                label,
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: color),
-              ),
-              Text(
-                subtitle,
-                style: const TextStyle(fontSize: 10, color: AppTheme.textMuted),
-              ),
-            ],
           ),
         ),
       ),

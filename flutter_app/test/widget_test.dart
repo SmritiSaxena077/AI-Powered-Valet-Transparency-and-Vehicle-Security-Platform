@@ -22,7 +22,7 @@ void main() {
     expect(find.byType(MaterialApp), findsOneWidget);
   });
 
-  testWidgets('LoginScreen only exposes Valet Staff and Management (no Customer login)', (WidgetTester tester) async {
+  testWidgets('LoginScreen requires real credentials (no Quick Access, no Customer login)', (WidgetTester tester) async {
     await tester.pumpWidget(
       MultiProvider(
         providers: [
@@ -34,8 +34,9 @@ void main() {
     );
 
     expect(find.text('Operations Sign In'), findsOneWidget);
-    expect(find.text('Valet Staff'), findsOneWidget);
-    expect(find.text('Management'), findsOneWidget);
+    expect(find.text('Sign In'), findsOneWidget);
+    expect(find.text('Quick Role Access'), findsNothing);
+    expect(find.text('Debug Quick Role Access'), findsNothing);
     expect(find.text('Customer'), findsNothing);
     expect(find.text('Register'), findsNothing);
   });
