@@ -22,7 +22,7 @@ class PredictionEstimateRequest(BaseModel):
 @router.post("/estimate")
 def estimate_retrieval_duration(
     payload: PredictionEstimateRequest,
-    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"]))
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"]))
 ):
     """Generates an on-the-fly retrieval duration prediction using Random Forest model."""
     features = payload.dict()

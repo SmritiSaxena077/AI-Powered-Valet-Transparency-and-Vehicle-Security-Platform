@@ -5,7 +5,6 @@ import 'core/app_theme.dart';
 import 'providers/auth_provider.dart';
 import 'screens/auth/login_screen.dart';
 import 'screens/onboarding/welcome_onboarding_screen.dart';
-import 'screens/customer/customer_home_screen.dart';
 import 'screens/staff/staff_home_screen.dart';
 import 'screens/admin/admin_home_screen.dart';
 import 'services/api_service.dart';
@@ -29,9 +28,9 @@ class AiValetApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'AI Valet Platform',
+      title: 'AI Valet Management',
       debugShowCheckedModeBanner: false,
-      theme: AppTheme.lightTheme,
+      theme: AppTheme.navyTheme,
       home: const _RootGate(),
     );
   }
@@ -47,7 +46,7 @@ class _RootGate extends StatelessWidget {
       return const Scaffold(
         backgroundColor: AppTheme.bgCanvas,
         body: Center(
-          child: CircularProgressIndicator(color: AppTheme.electricBlue),
+          child: CircularProgressIndicator(color: AppTheme.skyBlue),
         ),
       );
     }
@@ -57,13 +56,9 @@ class _RootGate extends StatelessWidget {
       }
       return const LoginScreen();
     }
-    switch (auth.user!.role) {
-      case 'admin':
-        return const AdminHomeScreen();
-      case 'valet_staff':
-        return const StaffHomeScreen();
-      default:
-        return const CustomerHomeScreen();
+    if (auth.isAdmin) {
+      return const AdminHomeScreen();
     }
+    return const StaffHomeScreen();
   }
 }

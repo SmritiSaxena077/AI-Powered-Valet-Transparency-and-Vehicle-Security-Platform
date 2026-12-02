@@ -1,78 +1,212 @@
 import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
+
 from app.database.session import get_db
-from app.models.models import ValetTicket, Vehicle, ParkingSlot, ValetStaff, User
-from app.schemas.schemas import TicketCreate, TicketOut, TicketStatusUpdate, TicketAssignSlot
+from app.models.models import (
+    ValetTicket, Vehicle, ParkingSlot, ValetStaff, Customer
+)
+from app.schemas.schemas import (
+    TicketCreate, TicketOut, TicketStatusUpdate, TicketAssignSlot,
+    StaffVehicleRegisterRequest, SendTicketRequest
+)
 from app.core.security import require_roles
 from app.utils.qr_generator import generate_ticket_qr_base64
 from app.services.notification_service import NotificationService
+from app.services.messaging_service import MessagingService
 
 router = APIRouter(prefix="/api/tickets", tags=["Valet Tickets"])
+
+
+@router.post("/register-vehicle", response_model=TicketOut, status_code=status.HTTP_201_CREATED)
+def staff_register_vehicle(
+    payload: StaffVehicleRegisterRequest,
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """
+    Valet Staff registers a walk-in customer & vehicle, assigns an available parking slot,
+    records check-in time, and generates a unique digital parking ticket.
+    """
+    user_id = int(current_user["sub"])
+    clean_plate = payload.license_plate.strip().upper()
+    clean_phone = payload.customer_phone.strip()
+    clean_name = payload.customer_name.strip()
+
+    # Check if this vehicle already has an active open ticket
+    existing_vehicle = db.query(Vehicle).filter(Vehicle.license_plate == clean_plate).first()
+    if existing_vehicle:
+        open_ticket = (
+            db.query(ValetTicket)
+            .filter(
+                ValetTicket.vehicle_id == existing_vehicle.id,
+                ValetTicket.status != "completed",
+            )
+            .first()
+        )
+        if open_ticket:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Vehicle {clean_plate} already has an active ticket ({open_ticket.ticket_uuid}).",
+            )
+
+    # Validate selected parking slot
+    slot = db.query(ParkingSlot).filter(ParkingSlot.id == payload.slot_id).first()
+    if not slot:
+        raise HTTPException(status_code=404, detail="Selected parking slot not found.")
+    if slot.status != "available":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Slot {slot.slot_number} is currently {slot.status}. Choose an available slot.",
+        )
+
+    # Create or update Customer record (walk-in, no app required)
+    customer = db.query(Customer).filter(Customer.phone == clean_phone).first()
+    if not customer:
+        customer = Customer(
+            full_name=clean_name,
+            phone=clean_phone,
+            email=payload.customer_email,
+        )
+        db.add(customer)
+        db.commit()
+        db.refresh(customer)
+    else:
+        customer.full_name = clean_name
+        db.commit()
+
+    # Create or update Vehicle record
+    if existing_vehicle:
+        vehicle = existing_vehicle
+        vehicle.owner_customer_id = customer.id
+        vehicle.customer_name = clean_name
+        vehicle.customer_phone = clean_phone
+        vehicle.make = payload.brand.strip()
+        vehicle.model = payload.model.strip()
+        vehicle.color = payload.color.strip()
+        vehicle.vehicle_type = payload.vehicle_type or "Sedan"
+        if payload.notes:
+            vehicle.notes = payload.notes
+        db.commit()
+        db.refresh(vehicle)
+    else:
+        vehicle = Vehicle(
+            customer_id=user_id,
+            owner_customer_id=customer.id,
+            customer_name=clean_name,
+            customer_phone=clean_phone,
+            license_plate=clean_plate,
+            make=payload.brand.strip(),
+            model=payload.model.strip(),
+            color=payload.color.strip(),
+            vehicle_type=payload.vehicle_type or "Sedan",
+            notes=payload.notes,
+        )
+        db.add(vehicle)
+        db.commit()
+        db.refresh(vehicle)
+
+    # Find staff profile of logged-in attendant if exists
+    staff_prof = db.query(ValetStaff).filter(ValetStaff.user_id == user_id).first()
+
+    # Assign slot & generate unique ticket
+    now = datetime.now(timezone.utc)
+    slot.status = "occupied"
+    t_uuid = f"TKT-{uuid.uuid4().hex[:8].upper()}"
+    pin = str(uuid.uuid4().int % 9000 + 1000)
+
+    new_ticket = ValetTicket(
+        ticket_uuid=t_uuid,
+        customer_id=user_id,
+        walkin_customer_id=customer.id,
+        customer_name=clean_name,
+        customer_phone=clean_phone,
+        vehicle_id=vehicle.id,
+        staff_id=staff_prof.id if staff_prof else None,
+        slot_id=slot.id,
+        status="parked",
+        check_in_time=now,
+        parked_time=now,
+        qr_code_token=f"QR-{t_uuid}",
+        pin_code=pin,
+        fee=30.0,
+        payment_status="unpaid",
+        ticket_delivery_status="pending",
+        notes=payload.notes or f"Registered by staff at Zone {slot.section} ({slot.floor_level}), Slot {slot.slot_number}",
+        created_at=now,
+    )
+    db.add(new_ticket)
+    db.commit()
+    db.refresh(new_ticket)
+
+    NotificationService.log_activity(
+        db,
+        action="VEHICLE_REGISTERED_AND_PARKED",
+        user_id=user_id,
+        entity_type="valet_ticket",
+        entity_id=new_ticket.id,
+        details=f"Registered {clean_plate} ({vehicle.make} {vehicle.model}, {vehicle.color}) for {clean_name} at Slot {slot.slot_number}. Ticket: {t_uuid}",
+    )
+
+    return new_ticket
+
 
 @router.post("", response_model=TicketOut, status_code=status.HTTP_201_CREATED)
 def create_valet_ticket(
     payload: TicketCreate,
-    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"])),
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
-    """Customer requests valet parking for one of their vehicles."""
+    """Legacy/utility ticket creation for Staff & Admin."""
     user_id = int(current_user["sub"])
-    # Resolve vehicle or auto-register for customer if plate and model provided
     vehicle = None
     if payload.vehicle_id:
         vehicle = db.query(Vehicle).filter(Vehicle.id == payload.vehicle_id).first()
     elif payload.vehicle_plate:
-        # Check if plate already registered
-        vehicle = db.query(Vehicle).filter(Vehicle.license_plate == payload.vehicle_plate.upper().strip()).first()
+        plate = payload.vehicle_plate.upper().strip()
+        vehicle = db.query(Vehicle).filter(Vehicle.license_plate == plate).first()
         if not vehicle:
             vehicle = Vehicle(
-                customer_id=user_id,
-                license_plate=payload.vehicle_plate.upper().strip(),
+                customer_name=payload.customer_name or "Walk-in Guest",
+                customer_phone=payload.customer_phone,
+                license_plate=plate,
                 make=payload.vehicle_model.split()[0] if payload.vehicle_model else "Vehicle",
                 model=payload.vehicle_model if payload.vehicle_model else "Custom Model",
                 year=2024,
                 color="Standard",
-                vehicle_type="Car"
+                vehicle_type="Sedan",
             )
             db.add(vehicle)
             db.commit()
             db.refresh(vehicle)
-    else:
-        # Fallback to customer's first vehicle if exists
-        vehicle = db.query(Vehicle).filter(Vehicle.customer_id == user_id).first()
 
     if not vehicle:
         raise HTTPException(status_code=400, detail="Vehicle details or valid vehicle_id required.")
 
-    # Calculate fee based on duration hours @ 30 Rs/hr
     duration = max(1.0, float(payload.duration_hours or 1.0))
     rate = float(payload.hourly_rate or 30.0)
     calculated_fee = round(duration * rate, 2)
 
-    # Format destination and notes
-    destination_info = f"Hotel/Venue: {payload.hotel_name or 'City Portico'} | Expected Stay: {duration:.1f} hrs @ Rs.{rate:.0f}/hr"
-    combined_notes = f"{destination_info} | Method: {payload.payment_method or 'Cash'}"
-    if payload.notes:
-        combined_notes += f" | Note: {payload.notes}"
-
-    # Generate unique ticket UUID
     t_uuid = f"TKT-{uuid.uuid4().hex[:8].upper()}"
-    pin = str(uuid.uuid4().int)[:4]
+    pin = str(uuid.uuid4().int % 9000 + 1000)
+    now = datetime.now(timezone.utc)
 
     new_ticket = ValetTicket(
         ticket_uuid=t_uuid,
-        customer_id=user_id if current_user["role"] == "customer" else vehicle.customer_id,
+        customer_name=payload.customer_name or vehicle.customer_name or "Valet Guest",
+        customer_phone=payload.customer_phone or vehicle.customer_phone,
         vehicle_id=vehicle.id,
         status="requested",
+        check_in_time=now,
         qr_code_token=f"QR-{t_uuid}",
         pin_code=pin,
         fee=calculated_fee,
-        payment_status=payload.payment_status or ("paid" if payload.payment_method in ["upi", "fastag", "cash_entry"] else "unpaid"),
-        notes=combined_notes,
-        created_at=datetime.now(timezone.utc)
+        payment_status=payload.payment_status or "unpaid",
+        notes=payload.notes,
+        created_at=now,
     )
     db.add(new_ticket)
     db.commit()
@@ -84,33 +218,67 @@ def create_valet_ticket(
         user_id=user_id,
         entity_type="valet_ticket",
         entity_id=new_ticket.id,
-        details=f"Valet ticket {t_uuid} requested for vehicle {vehicle.license_plate}."
+        details=f"Valet ticket {t_uuid} created for vehicle {vehicle.license_plate}.",
     )
-
     return new_ticket
+
 
 @router.get("", response_model=List[TicketOut])
 def list_tickets(
     status_filter: Optional[str] = None,
-    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"])),
+    search: Optional[str] = Query(None),
+    active_only: bool = Query(False),
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
-    """List valet tickets. Customers see their own; Staff/Admin see all."""
-    user_id = int(current_user["sub"])
-    role = current_user["role"]
+    """List valet tickets for Staff & Management, supporting search by plate, ticket ID, or customer."""
+    query = db.query(ValetTicket).outerjoin(Vehicle, ValetTicket.vehicle_id == Vehicle.id)
 
-    query = db.query(ValetTicket)
-    if role == "customer":
-        query = query.filter(ValetTicket.customer_id == user_id)
+    if active_only:
+        query = query.filter(ValetTicket.status != "completed")
     if status_filter:
         query = query.filter(ValetTicket.status == status_filter)
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                ValetTicket.ticket_uuid.ilike(q),
+                ValetTicket.customer_name.ilike(q),
+                ValetTicket.customer_phone.ilike(q),
+                Vehicle.license_plate.ilike(q),
+                Vehicle.make.ilike(q),
+                Vehicle.model.ilike(q),
+            )
+        )
 
     return query.order_by(ValetTicket.created_at.desc()).all()
+
+
+@router.get("/history", response_model=List[TicketOut])
+def get_parking_history(
+    search: Optional[str] = Query(None),
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Complete parking and handover history for Staff & Management."""
+    query = db.query(ValetTicket).outerjoin(Vehicle, ValetTicket.vehicle_id == Vehicle.id)
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                ValetTicket.ticket_uuid.ilike(q),
+                ValetTicket.customer_name.ilike(q),
+                ValetTicket.customer_phone.ilike(q),
+                Vehicle.license_plate.ilike(q),
+            )
+        )
+    return query.order_by(ValetTicket.created_at.desc()).limit(200).all()
+
 
 @router.get("/{ticket_identifier}", response_model=TicketOut)
 def get_ticket_details(
     ticket_identifier: str,
-    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"])),
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
     """Retrieve digital valet ticket details by UUID or numeric ID."""
@@ -121,21 +289,17 @@ def get_ticket_details(
 
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found.")
-
-    user_id = int(current_user["sub"])
-    role = current_user["role"]
-    if role == "customer" and ticket.customer_id != user_id:
-        raise HTTPException(status_code=403, detail="Unauthorized access to this ticket.")
-
     return ticket
+
 
 @router.get("/{ticket_identifier}/qr")
 def get_ticket_qr_code(
     ticket_identifier: str,
-    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"])),
+    request: Request,
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
-    """Generates and returns base64 QR code image payload for the digital ticket."""
+    """Generates and returns base64 QR code and public browser URL for the digital ticket."""
     if ticket_identifier.isdigit():
         ticket = db.query(ValetTicket).filter(ValetTicket.id == int(ticket_identifier)).first()
     else:
@@ -145,12 +309,40 @@ def get_ticket_qr_code(
         raise HTTPException(status_code=404, detail="Ticket not found.")
 
     qr_base64 = generate_ticket_qr_base64(ticket.ticket_uuid, ticket.pin_code or "1234")
+    public_url = MessagingService.build_ticket_url(ticket.ticket_uuid)
     return {
         "ticket_uuid": ticket.ticket_uuid,
         "pin_code": ticket.pin_code,
         "qr_code_image": qr_base64,
-        "verification_url": f"/ticket/{ticket.ticket_uuid}"
+        "verification_url": f"/ticket/{ticket.ticket_uuid}",
+        "public_ticket_url": public_url,
     }
+
+
+@router.post("/{ticket_id}/send-ticket")
+def send_customer_digital_ticket(
+    ticket_id: int,
+    payload: SendTicketRequest,
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Sends the secure web-based digital parking ticket link to customer via SMS or WhatsApp."""
+    ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found.")
+
+    try:
+        return MessagingService.send_digital_ticket(
+            db=db,
+            ticket=ticket,
+            channel=payload.channel,
+            recipient_phone=payload.phone,
+            base_url=payload.base_url,
+            user_id=int(current_user["sub"]),
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
 
 @router.put("/{ticket_id}/assign-slot", response_model=TicketOut)
 def assign_parking_slot(
@@ -159,7 +351,7 @@ def assign_parking_slot(
     current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
-    """Staff assigns a parking slot and attendant to the ticket."""
+    """Staff assigns or reassigns a parking slot to the ticket."""
     ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found.")
@@ -168,7 +360,9 @@ def assign_parking_slot(
     if not slot:
         raise HTTPException(status_code=404, detail="Parking slot not found.")
 
-    # Free previous slot if any
+    if slot.status != "available" and ticket.slot_id != slot.id:
+        raise HTTPException(status_code=400, detail=f"Slot {slot.slot_number} is currently {slot.status}.")
+
     if ticket.slot_id and ticket.slot_id != slot.id:
         prev_slot = db.query(ParkingSlot).filter(ParkingSlot.id == ticket.slot_id).first()
         if prev_slot:
@@ -189,16 +383,16 @@ def assign_parking_slot(
         user_id=int(current_user["sub"]),
         entity_type="valet_ticket",
         entity_id=ticket.id,
-        details=f"Assigned slot {slot.slot_number} to vehicle {ticket.vehicle.license_plate}."
+        details=f"Assigned slot {slot.slot_number} to vehicle {ticket.vehicle.license_plate}.",
     )
-
     return ticket
+
 
 @router.put("/{ticket_id}/status", response_model=TicketOut)
 def update_ticket_status(
     ticket_id: int,
     payload: TicketStatusUpdate,
-    current_user: dict = Depends(require_roles(["valet_staff", "admin", "customer"])),
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
     """Update ticket lifecycle status."""
@@ -207,16 +401,22 @@ def update_ticket_status(
         raise HTTPException(status_code=404, detail="Ticket not found.")
 
     target_status = payload.status.lower()
+    now = datetime.now(timezone.utc)
     ticket.status = target_status
 
     if target_status == "checked_in":
-        ticket.check_in_time = datetime.now(timezone.utc)
+        ticket.check_in_time = now
     elif target_status == "parked":
-        ticket.parked_time = datetime.now(timezone.utc)
+        ticket.parked_time = now
     elif target_status == "retrieval_requested":
-        ticket.retrieval_requested_time = datetime.now(timezone.utc)
+        ticket.retrieval_requested_time = now
+    elif target_status in ("preparing", "in_retrieval"):
+        ticket.status = "in_retrieval"
+        ticket.preparing_at = now
+    elif target_status == "ready_for_pickup":
+        ticket.ready_at = now
     elif target_status == "completed":
-        ticket.check_out_time = datetime.now(timezone.utc)
+        ticket.check_out_time = now
         if ticket.parking_slot:
             ticket.parking_slot.status = "available"
 
@@ -228,18 +428,14 @@ def update_ticket_status(
 @router.post("/{ticket_id}/pay", response_model=TicketOut)
 def pay_valet_ticket(
     ticket_id: int,
-    payment_method: str = "card",
-    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"])),
+    payment_method: str = "upi",
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
-    """Process valet ticket payment and mark payment_status as paid."""
+    """Record valet fee settlement."""
     ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found.")
-
-    user_id = int(current_user["sub"])
-    if current_user["role"] == "customer" and ticket.customer_id != user_id:
-        raise HTTPException(status_code=403, detail="Unauthorized access to this ticket.")
 
     ticket.payment_status = "paid"
     db.commit()
@@ -248,10 +444,9 @@ def pay_valet_ticket(
     NotificationService.log_activity(
         db,
         action="TICKET_PAID",
-        user_id=user_id,
+        user_id=int(current_user["sub"]),
         entity_type="valet_ticket",
         entity_id=ticket.id,
-        details=f"Payment of ${ticket.fee:.2f} completed via {payment_method.upper()} for ticket {ticket.ticket_uuid}."
+        details=f"Payment of Rs.{ticket.fee:.2f} completed via {payment_method.upper()} for ticket {ticket.ticket_uuid}.",
     )
-
     return ticket

@@ -1,11 +1,11 @@
 from app.models.models import (
-    User, Vehicle, ValetStaff, ParkingSlot, ValetTicket,
+    User, Customer, Vehicle, ValetStaff, ParkingZone, ParkingSlot, ValetTicket,
     VehicleImage, DamageReport, GpsTracking, SecurityAlert,
-    RetrievalRequest, PredictionResult, ActivityLog
+    RetrievalRequest, HandoverRecord, MessageDeliveryLog, PredictionResult, ActivityLog
 )
 
 __all__ = [
-    "User", "Vehicle", "ValetStaff", "ParkingSlot", "ValetTicket",
+    "User", "Customer", "Vehicle", "ValetStaff", "ParkingZone", "ParkingSlot", "ValetTicket",
     "VehicleImage", "DamageReport", "GpsTracking", "SecurityAlert",
-    "RetrievalRequest", "PredictionResult", "ActivityLog"
+    "RetrievalRequest", "HandoverRecord", "MessageDeliveryLog", "PredictionResult", "ActivityLog"
 ]

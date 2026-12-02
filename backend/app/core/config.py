@@ -60,6 +60,18 @@ class Settings(BaseSettings):
     GEOFENCE_RADIUS_METERS: float = float(os.getenv("GEOFENCE_RADIUS_METERS", 400.0))
     SPEED_LIMIT_KMH: float = float(os.getenv("SPEED_LIMIT_KMH", 35.0))
 
+    # Public Digital Ticket & Messaging (SMS / WhatsApp)
+    PUBLIC_BASE_URL: str = os.getenv("PUBLIC_BASE_URL", "https://ai-powered-valet-transparency-and.onrender.com")
+    SMS_PROVIDER: str = os.getenv("SMS_PROVIDER", "auto")  # auto, twilio, dev_fallback
+    TWILIO_ACCOUNT_SID: str = os.getenv("TWILIO_ACCOUNT_SID", "")
+    TWILIO_AUTH_TOKEN: str = os.getenv("TWILIO_AUTH_TOKEN", "")
+    TWILIO_SMS_FROM: str = os.getenv("TWILIO_SMS_FROM", "")
+    TWILIO_WHATSAPP_FROM: str = os.getenv("TWILIO_WHATSAPP_FROM", "")
+    TICKET_MESSAGE_TEMPLATE: str = os.getenv(
+        "TICKET_MESSAGE_TEMPLATE",
+        "AI Valet Digital Ticket for {plate} ({brand_model}). Slot: {slot}. Pickup PIN: {pin}. Open your live ticket & request your car anytime: {ticket_url}"
+    )
+
     CORS_ORIGINS: List[str] = [
         "http://localhost:5173",
         "http://localhost:3000",

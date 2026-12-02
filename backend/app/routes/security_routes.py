@@ -13,7 +13,7 @@ router = APIRouter(prefix="/api/security", tags=["Security & Incident Response"]
 def get_security_alerts(
     status_filter: Optional[str] = None,
     severity_filter: Optional[str] = None,
-    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"])),
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
     """Retrieve security alerts. Filterable by status (active/resolved) and severity."""

@@ -1,20 +1,139 @@
 import os
-import uuid
 import json
 from datetime import datetime, timedelta
+from sqlalchemy import inspect, text
 from app.database.session import engine, SessionLocal, Base, ACTIVE_DIALECT
 from app.models.models import (
-    User, Vehicle, ValetStaff, ParkingSlot, ValetTicket,
+    User, Customer, Vehicle, ValetStaff, ParkingZone, ParkingSlot, ValetTicket,
     VehicleImage, DamageReport, GpsTracking, SecurityAlert,
-    RetrievalRequest, PredictionResult, ActivityLog
+    RetrievalRequest, HandoverRecord, MessageDeliveryLog, PredictionResult, ActivityLog
 )
 from app.core.security import get_password_hash
 from app.core.config import settings
 
+
+def ensure_schema_migrations(target_engine):
+    """
+    Idempotently adds any missing columns defined in SQLAlchemy models
+    and relaxes legacy NOT NULL constraints on PostgreSQL without losing existing data.
+    """
+    inspector = inspect(target_engine)
+    dialect = ACTIVE_DIALECT.lower()
+
+    def _sql_type(col) -> str:
+        t_str = str(col.type)
+        if dialect == "sqlite":
+            if "BOOLEAN" in t_str.upper():
+                return "BOOLEAN"
+            if "DATETIME" in t_str.upper() or "TIMESTAMP" in t_str.upper():
+                return "TIMESTAMP"
+            return t_str
+        if "DATETIME" in t_str.upper():
+            return "TIMESTAMP"
+        return t_str
+
+    for table in Base.metadata.sorted_tables:
+        if not inspector.has_table(table.name):
+            continue
+        existing_cols = {c["name"] for c in inspector.get_columns(table.name)}
+        for col in table.columns:
+            if col.name not in existing_cols:
+                col_sql = _sql_type(col)
+                with target_engine.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE {table.name} ADD COLUMN {col.name} {col_sql}"))
+                    print(f"[MIGRATION] Added {table.name}.{col.name} ({col_sql})")
+
+    # On PostgreSQL, relax legacy NOT NULL constraints on customer_id so walk-in customers work cleanly
+    if dialect == "postgresql":
+        with target_engine.begin() as conn:
+            for tbl in ("vehicles", "valet_tickets", "retrieval_requests"):
+                try:
+                    conn.execute(text(f"ALTER TABLE {tbl} ALTER COLUMN customer_id DROP NOT NULL"))
+                except Exception:
+                    pass
+
+
+def _ensure_zones_and_backfill(db):
+    """Ensure ParkingZone records exist and backfill walk-in fields on existing records."""
+    default_zones = [
+        ("A", "Zone A • Main Portico", "Ground", "Primary standard check-in zone near hotel entrance"),
+        ("B", "Zone B • Sub-Level Garage", "Basement 1", "Covered lower-level parking bay"),
+        ("VIP", "VIP Executive Bay", "Ground", "Covered priority bay near lobby"),
+        ("EV", "EV Charging Zone", "Ground", "Electric vehicle high-speed charging bays"),
+    ]
+    zone_map = {}
+    for code, name, floor, desc in default_zones:
+        z = db.query(ParkingZone).filter(ParkingZone.code == code).first()
+        if not z:
+            z = ParkingZone(code=code, name=name, floor_level=floor, description=desc, is_active=True)
+            db.add(z)
+            db.commit()
+            db.refresh(z)
+        zone_map[code] = z
+
+    # Backfill slot zone_id
+    slots_without_zone = db.query(ParkingSlot).filter(ParkingSlot.zone_id == None).all()
+    for s in slots_without_zone:
+        z = zone_map.get(s.section)
+        if z:
+            s.zone_id = z.id
+
+    # Backfill customer_name & customer_phone on vehicles and tickets
+    for v in db.query(Vehicle).all():
+        if not v.customer_name and v.customer:
+            v.customer_name = v.customer.full_name
+            v.customer_phone = v.customer.phone or "+1 (555) 010-0000"
+        if v.customer_name and not v.owner_customer_id:
+            cust = db.query(Customer).filter(Customer.phone == (v.customer_phone or "")).first()
+            if not cust:
+                cust = Customer(
+                    full_name=v.customer_name,
+                    phone=v.customer_phone or "+1 (555) 010-0000",
+                    email=v.customer.email if v.customer else None,
+                    user_id=v.customer_id,
+                )
+                db.add(cust)
+                db.commit()
+                db.refresh(cust)
+            v.owner_customer_id = cust.id
+
+    for t in db.query(ValetTicket).all():
+        if not t.customer_name:
+            if t.vehicle and t.vehicle.customer_name:
+                t.customer_name = t.vehicle.customer_name
+                t.customer_phone = t.vehicle.customer_phone
+                t.walkin_customer_id = t.vehicle.owner_customer_id
+            elif t.customer:
+                t.customer_name = t.customer.full_name
+                t.customer_phone = t.customer.phone or "+1 (555) 010-0000"
+        if t.status == "completed" and not t.handover_record:
+            checkin_t = t.check_in_time or t.created_at or datetime.utcnow()
+            checkout_t = t.check_out_time or datetime.utcnow()
+            duration_mins = round(max(1.0, (checkout_t - checkin_t).total_seconds() / 60.0), 1)
+            db.add(HandoverRecord(
+                ticket_id=t.id,
+                vehicle_id=t.vehicle_id,
+                customer_name=t.customer_name or "Walk-in Guest",
+                customer_phone=t.customer_phone,
+                staff_id=t.staff_id,
+                verified_by_user_id=None,
+                verification_method="pin",
+                verified_code=t.pin_code,
+                released_slot_number=t.parking_slot.slot_number if t.parking_slot else "A-101",
+                checkin_time=checkin_t,
+                handover_time=checkout_t,
+                total_duration_minutes=duration_mins,
+                notes="Completed valet handover record.",
+            ))
+
+    db.commit()
+
+
 def init_db():
     print(f"[*] Initializing database tables using engine dialect: {ACTIVE_DIALECT.upper()}...")
     Base.metadata.create_all(bind=engine)
-    print("[+] All 12 tables created or verified successfully!")
+    ensure_schema_migrations(engine)
+    print("[+] All platform tables created/migrated successfully!")
 
     # Ensure static directories exist
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
@@ -22,19 +141,19 @@ def init_db():
 
     db = SessionLocal()
     try:
-        # Check if already seeded
         admin_check = db.query(User).filter(User.email == "admin@valetai.com").first()
         if admin_check:
-            print("[*] Database is already seeded with initial data. Skipping seed.")
+            _ensure_zones_and_backfill(db)
+            print("[*] Database already seeded; verified zones and schema backfill.")
             return
 
         print("[*] Seeding initial demonstration data...")
 
-        # 1. Users
+        # 1. Users (Staff & Management; legacy customer accounts retained for existing DB FK compatibility)
         admin_user = User(
             email="admin@valetai.com",
             hashed_password=get_password_hash("admin123"),
-            full_name="Alexander Vance (Chief Admin)",
+            full_name="Alexander Vance (Chief Manager)",
             phone="+1 (555) 019-2831",
             role="admin",
             is_active=True
@@ -55,24 +174,13 @@ def init_db():
             role="valet_staff",
             is_active=True
         )
-        customer1 = User(
-            email="john@example.com",
-            hashed_password=get_password_hash("customer123"),
-            full_name="Johnathan Hayes",
-            phone="+1 (555) 018-4422",
-            role="customer",
-            is_active=True
-        )
-        customer2 = User(
-            email="sarah@example.com",
-            hashed_password=get_password_hash("customer123"),
-            full_name="Sarah Jenkins",
-            phone="+1 (555) 017-9911",
-            role="customer",
-            is_active=True
-        )
+        db.add_all([admin_user, staff_user1, staff_user2])
+        db.commit()
 
-        db.add_all([admin_user, staff_user1, staff_user2, customer1, customer2])
+        # Walk-in Customers (no app login required)
+        cust1 = Customer(full_name="Johnathan Hayes", phone="+919876543210", email="john@example.com")
+        cust2 = Customer(full_name="Sarah Jenkins", phone="+919811223344", email="sarah@example.com")
+        db.add_all([cust1, cust2])
         db.commit()
 
         # 2. Staff Profiles
@@ -95,46 +203,37 @@ def init_db():
         db.add_all([staff_profile1, staff_profile2])
         db.commit()
 
-        # 3. Parking Slots
+        # 3. Zones & Parking Slots
+        z_a = ParkingZone(code="A", name="Zone A • Main Portico", floor_level="Ground")
+        z_b = ParkingZone(code="B", name="Zone B • Sub-Level Garage", floor_level="Basement 1")
+        z_vip = ParkingZone(code="VIP", name="VIP Executive Bay", floor_level="Ground")
+        z_ev = ParkingZone(code="EV", name="EV Charging Zone", floor_level="Ground")
+        db.add_all([z_a, z_b, z_vip, z_ev])
+        db.commit()
+
         slots = []
-        # Ground Floor Zone A
         for i in range(1, 11):
             slots.append(ParkingSlot(
-                slot_number=f"A-{100+i}",
-                section="A",
-                floor_level="Ground",
-                slot_type="Standard",
-                status="available",
+                slot_number=f"A-{100+i}", zone_id=z_a.id, section="A",
+                floor_level="Ground", slot_type="Standard", status="available",
                 distance_meters=35.0 + (i * 2.5)
             ))
-        # Basement 1 Zone B
         for i in range(1, 11):
             slots.append(ParkingSlot(
-                slot_number=f"B-{200+i}",
-                section="B",
-                floor_level="Basement 1",
-                slot_type="Standard",
-                status="available",
+                slot_number=f"B-{200+i}", zone_id=z_b.id, section="B",
+                floor_level="Basement 1", slot_type="Standard", status="available",
                 distance_meters=85.0 + (i * 3.0)
             ))
-        # VIP Slots
         for i in range(1, 5):
             slots.append(ParkingSlot(
-                slot_number=f"VIP-{i:02d}",
-                section="VIP",
-                floor_level="Ground",
-                slot_type="VIP",
-                status="available",
+                slot_number=f"VIP-{i:02d}", zone_id=z_vip.id, section="VIP",
+                floor_level="Ground", slot_type="VIP", status="available",
                 distance_meters=15.0 + (i * 2.0)
             ))
-        # EV Charging Slots
         for i in range(1, 5):
             slots.append(ParkingSlot(
-                slot_number=f"EV-{i:02d}",
-                section="EV",
-                floor_level="Ground",
-                slot_type="EV",
-                status="available",
+                slot_number=f"EV-{i:02d}", zone_id=z_ev.id, section="EV",
+                floor_level="Ground", slot_type="EV", status="available",
                 distance_meters=25.0 + (i * 2.5)
             ))
         db.add_all(slots)
@@ -142,249 +241,120 @@ def init_db():
 
         # 4. Vehicles
         v1 = Vehicle(
-            customer_id=customer1.id,
-            license_plate="CA-9XJ821",
-            make="BMW",
-            model="M340i xDrive",
-            year=2023,
-            color="Portimao Blue",
-            vehicle_type="Luxury",
-            notes="Please park in covered VIP slot away from pillars."
+            owner_customer_id=cust1.id, customer_name=cust1.full_name, customer_phone=cust1.phone,
+            license_plate="UP16AX1234", make="BMW", model="3 Series M340i", year=2023,
+            color="Portimao Blue", vehicle_type="Luxury", notes="Covered VIP bay preferred."
         )
         v2 = Vehicle(
-            customer_id=customer1.id,
-            license_plate="CA-4EVA99",
-            make="Tesla",
-            model="Model Y Long Range",
-            year=2024,
-            color="Pearl White",
-            vehicle_type="Electric",
-            notes="Charge vehicle if battery is below 40%."
+            owner_customer_id=cust1.id, customer_name=cust1.full_name, customer_phone=cust1.phone,
+            license_plate="DL8CA5678", make="Audi", model="A4 Technology", year=2024,
+            color="Glacier White", vehicle_type="Sedan", notes="Handle carefully."
         )
         v3 = Vehicle(
-            customer_id=customer2.id,
-            license_plate="NY-Q78891",
-            make="Audi",
-            model="Q7 Prestige",
-            year=2022,
-            color="Mythos Black",
-            vehicle_type="SUV",
-            notes="Child car seat installed in back right."
+            owner_customer_id=cust2.id, customer_name=cust2.full_name, customer_phone=cust2.phone,
+            license_plate="MH12DE9090", make="Mercedes-Benz", model="C300 AMG", year=2023,
+            color="Obsidian Black", vehicle_type="Luxury", notes="Smooth handover verified."
         )
-        v4 = Vehicle(
-            customer_id=customer2.id,
-            license_plate="CA-7KPL02",
-            make="Porsche",
-            model="Taycan 4S",
-            year=2023,
-            color="Frozen Blue",
-            vehicle_type="Luxury",
-            notes="Handle with extra care. Ceramic coated."
-        )
-        db.add_all([v1, v2, v3, v4])
+        db.add_all([v1, v2, v3])
         db.commit()
 
-        # 5. Tickets in various realistic stages
-        # Ticket 1: Currently Parked (BMW M340i)
-        slot_a1 = db.query(ParkingSlot).filter(ParkingSlot.slot_number == "VIP-01").first()
-        slot_a1.status = "occupied"
-        
+        # 5. Tickets
+        slot_vip1 = db.query(ParkingSlot).filter(ParkingSlot.slot_number == "VIP-01").first()
+        slot_vip1.status = "occupied"
         t1_uuid = "TKT-VALET-202601"
         t1 = ValetTicket(
-            ticket_uuid=t1_uuid,
-            customer_id=customer1.id,
-            vehicle_id=v1.id,
-            staff_id=staff_profile1.id,
-            slot_id=slot_a1.id,
+            ticket_uuid=t1_uuid, walkin_customer_id=cust1.id,
+            customer_name=cust1.full_name, customer_phone=cust1.phone,
+            vehicle_id=v1.id, staff_id=staff_profile1.id, slot_id=slot_vip1.id,
             status="parked",
             check_in_time=datetime.utcnow() - timedelta(hours=2, minutes=15),
             parked_time=datetime.utcnow() - timedelta(hours=2, minutes=5),
-            qr_code_token=f"QR-{t1_uuid}",
-            pin_code="8492",
-            estimated_wait_time_mins=6.0,
-            fee=30.0,
-            payment_status="paid",
-            notes="VIP Customer - Checked in with full 4-angle visual inspection"
+            qr_code_token=f"QR-{t1_uuid}", pin_code="8492",
+            estimated_wait_time_mins=5.0, fee=30.0, payment_status="unpaid",
+            notes="Checked in with camera inspection."
         )
 
-        # Ticket 2: Retrieval Requested (Tesla Model Y)
-        slot_ev1 = db.query(ParkingSlot).filter(ParkingSlot.slot_number == "EV-01").first()
-        slot_ev1.status = "occupied"
+        slot_a1 = db.query(ParkingSlot).filter(ParkingSlot.slot_number == "A-101").first()
+        slot_a1.status = "occupied"
         t2_uuid = "TKT-VALET-202602"
         t2 = ValetTicket(
-            ticket_uuid=t2_uuid,
-            customer_id=customer1.id,
-            vehicle_id=v2.id,
-            staff_id=staff_profile2.id,
-            slot_id=slot_ev1.id,
+            ticket_uuid=t2_uuid, walkin_customer_id=cust1.id,
+            customer_name=cust1.full_name, customer_phone=cust1.phone,
+            vehicle_id=v2.id, staff_id=staff_profile2.id, slot_id=slot_a1.id,
             status="retrieval_requested",
             check_in_time=datetime.utcnow() - timedelta(hours=3, minutes=30),
             parked_time=datetime.utcnow() - timedelta(hours=3, minutes=20),
-            retrieval_requested_time=datetime.utcnow() - timedelta(minutes=7),
-            qr_code_token=f"QR-{t2_uuid}",
-            pin_code="3921",
-            estimated_wait_time_mins=4.5,
-            fee=25.0,
-            payment_status="paid",
-            notes="Retrieval priority requested through customer dashboard."
+            retrieval_requested_time=datetime.utcnow() - timedelta(minutes=5),
+            qr_code_token=f"QR-{t2_uuid}", pin_code="3921",
+            estimated_wait_time_mins=4.5, fee=25.0, payment_status="unpaid",
+            notes="Customer requested car via web ticket link."
         )
 
-        # Ticket 3: Completed Yesterday (Audi Q7)
         t3_uuid = "TKT-VALET-202603"
+        t3_in = datetime.utcnow() - timedelta(days=1, hours=4)
+        t3_out = datetime.utcnow() - timedelta(days=1, minutes=48)
         t3 = ValetTicket(
-            ticket_uuid=t3_uuid,
-            customer_id=customer2.id,
-            vehicle_id=v3.id,
-            staff_id=staff_profile1.id,
-            slot_id=None,
+            ticket_uuid=t3_uuid, walkin_customer_id=cust2.id,
+            customer_name=cust2.full_name, customer_phone=cust2.phone,
+            vehicle_id=v3.id, staff_id=staff_profile1.id, slot_id=None,
             status="completed",
-            check_in_time=datetime.utcnow() - timedelta(days=1, hours=4),
+            check_in_time=t3_in,
             parked_time=datetime.utcnow() - timedelta(days=1, hours=3, minutes=50),
             retrieval_requested_time=datetime.utcnow() - timedelta(days=1, hours=1),
-            check_out_time=datetime.utcnow() - timedelta(days=1, minutes=48),
-            qr_code_token=f"QR-{t3_uuid}",
-            pin_code="1144",
-            estimated_wait_time_mins=7.0,
-            fee=25.0,
-            payment_status="paid",
-            notes="Smooth retrieval, zero new damages verified at checkout."
+            check_out_time=t3_out,
+            qr_code_token=f"QR-{t3_uuid}", pin_code="1144",
+            estimated_wait_time_mins=6.0, fee=40.0, payment_status="paid",
+            notes="Handed over cleanly after PIN verification."
         )
-
         db.add_all([t1, t2, t3])
         db.commit()
 
-        # 6. Seed Inspection and Damage Reports for Ticket 1
-        d1 = DamageReport(
-            ticket_id=t1.id,
-            phase="check_in",
-            angle="front",
-            damage_type="scratch",
-            severity="minor",
-            confidence_score=0.91,
-            bounding_box=json.dumps({"x": 140, "y": 280, "w": 45, "h": 22}),
-            is_new_damage=False,
-            detection_method="YOLOv8_CV_Hybrid",
-            comparison_summary="Pre-existing minor surface clearcoat scratch near front left lower bumper."
-        )
-        d2 = DamageReport(
-            ticket_id=t1.id,
-            phase="check_in",
-            angle="left",
-            damage_type="dent",
-            severity="minor",
-            confidence_score=0.88,
-            bounding_box=json.dumps({"x": 310, "y": 195, "w": 38, "h": 35}),
-            is_new_damage=False,
-            detection_method="YOLOv8_CV_Hybrid",
-            comparison_summary="Pre-existing shallow door ding noted on driver side panel."
-        )
-        db.add_all([d1, d2])
+        # 6. Handover record for completed ticket
+        db.add(HandoverRecord(
+            ticket_id=t3.id, vehicle_id=v3.id,
+            customer_name=cust2.full_name, customer_phone=cust2.phone,
+            staff_id=staff_profile1.id, verified_by_user_id=staff_user1.id,
+            verification_method="pin", verified_code="1144",
+            released_slot_number="A-102",
+            checkin_time=t3_in, handover_time=t3_out, total_duration_minutes=192.0,
+            notes="Verified customer PIN before handover."
+        ))
 
-        # 7. Seed GPS Tracking Coordinates for Ticket 1 (Within Geofence)
+        # 7. Seed Retrieval Request for Ticket 2
+        db.add(RetrievalRequest(
+            ticket_id=t2.id, requester_phone=cust1.phone,
+            assigned_staff_id=staff_profile2.id,
+            requested_at=datetime.utcnow() - timedelta(minutes=5),
+            estimated_retrieval_mins=4.5, priority_score=1.8, priority_level="High",
+            status="queued", customer_notes="At main portico waiting for pickup."
+        ))
+
+        # 8. Seed GPS & Security Alert
         base_lat = settings.GEOFENCE_CENTER_LAT
         base_lng = settings.GEOFENCE_CENTER_LNG
-        gps_breadcrumbs = [
+        db.add_all([
             GpsTracking(
-                ticket_id=t1.id,
-                vehicle_id=v1.id,
-                latitude=base_lat + 0.0003,
-                longitude=base_lng + 0.0002,
-                speed_kmh=12.4,
-                heading=45.0,
-                is_in_geofence=True,
-                is_simulated=True,
+                ticket_id=t1.id, vehicle_id=v1.id,
+                latitude=base_lat + 0.0003, longitude=base_lng + 0.0002,
+                speed_kmh=12.4, heading=45.0, is_in_geofence=True, is_simulated=True,
                 recorded_at=datetime.utcnow() - timedelta(minutes=12)
             ),
             GpsTracking(
-                ticket_id=t1.id,
-                vehicle_id=v1.id,
-                latitude=base_lat + 0.0005,
-                longitude=base_lng + 0.0004,
-                speed_kmh=6.2,
-                heading=52.0,
-                is_in_geofence=True,
-                is_simulated=True,
-                recorded_at=datetime.utcnow() - timedelta(minutes=8)
-            ),
-            GpsTracking(
-                ticket_id=t1.id,
-                vehicle_id=v1.id,
-                latitude=base_lat + 0.0006,
-                longitude=base_lng + 0.0005,
-                speed_kmh=0.0,
-                heading=0.0,
-                is_in_geofence=True,
-                is_simulated=True,
+                ticket_id=t1.id, vehicle_id=v1.id,
+                latitude=base_lat + 0.0005, longitude=base_lng + 0.0004,
+                speed_kmh=0.0, heading=0.0, is_in_geofence=True, is_simulated=True,
                 recorded_at=datetime.utcnow() - timedelta(minutes=2)
+            ),
+            SecurityAlert(
+                ticket_id=t1.id, vehicle_id=v1.id,
+                alert_type="speed_violation", severity="medium",
+                title="Speed Anomaly on Approach Ramp",
+                description="Vehicle briefly hit 38.5 km/h inside facility.",
+                status="resolved", resolved_by="Alexander Vance",
+                resolved_at=datetime.utcnow() - timedelta(hours=1),
+                created_at=datetime.utcnow() - timedelta(hours=2)
             )
-        ]
-        db.add_all(gps_breadcrumbs)
-
-        # 8. Seed Security Alert for demonstration (Resolved earlier incident)
-        alert1 = SecurityAlert(
-            ticket_id=t1.id,
-            vehicle_id=v1.id,
-            alert_type="speed_violation",
-            severity="medium",
-            title="Speed Anomaly Detected on Incline Ramp",
-            description="Vehicle speed briefly registered 38.5 km/h on valet approach ramp (speed limit: 35 km/h). Valet notified.",
-            status="resolved",
-            resolved_by="Alexander Vance (Admin)",
-            resolved_at=datetime.utcnow() - timedelta(hours=1, minutes=45),
-            created_at=datetime.utcnow() - timedelta(hours=2, minutes=10)
-        )
-        db.add(alert1)
-
-        # 9. Seed Retrieval Request for Ticket 2
-        retrieval_req = RetrievalRequest(
-            ticket_id=t2.id,
-            customer_id=customer1.id,
-            assigned_staff_id=staff_profile2.id,
-            requested_at=datetime.utcnow() - timedelta(minutes=7),
-            estimated_retrieval_mins=4.5,
-            priority_score=1.8,
-            priority_level="High",
-            status="assigned",
-            customer_notes="Customer arriving at valet lobby in 5 minutes."
-        )
-        db.add(retrieval_req)
-
-        # 10. Seed Prediction Result for Ticket 2
-        pred1 = PredictionResult(
-            ticket_id=t2.id,
-            predicted_duration_minutes=4.5,
-            baseline_duration_minutes=7.2,
-            mae_margin=0.9,
-            confidence_score=0.94,
-            priority_recommendation="High",
-            model_version="RandomForestRegressor_v1.0",
-            features_snapshot=json.dumps({
-                "slot_distance": 25.0,
-                "floor_level": "Ground",
-                "vehicle_type": "Electric",
-                "staff_experience": 98,
-                "hour_of_day": 18,
-                "active_queue_size": 2
-            })
-        )
-        db.add(pred1)
-
-        # 11. Activity Logs
-        log1 = ActivityLog(
-            user_id=staff_user1.id,
-            action="CHECK_IN_COMPLETED",
-            entity_type="valet_ticket",
-            entity_id=t1.id,
-            details="Completed 4-point condition scan for vehicle CA-9XJ821. Parked in slot VIP-01."
-        )
-        log2 = ActivityLog(
-            user_id=customer1.id,
-            action="RETRIEVAL_REQUESTED",
-            entity_type="valet_ticket",
-            entity_id=t2.id,
-            details="Customer initiated retrieval request via mobile app for vehicle CA-4EVA99."
-        )
-        db.add_all([log1, log2])
+        ])
 
         db.commit()
         print("[+] Demonstration database seeding completed successfully!")
@@ -395,6 +365,7 @@ def init_db():
         raise e
     finally:
         db.close()
+
 
 if __name__ == "__main__":
     init_db()

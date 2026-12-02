@@ -24,23 +24,21 @@ comparator = VehicleImageComparator(detector)
 async def upload_inspection_image(
     ticket_id: int,
     phase: str = Form("check_in"),  # check_in, check_out
-    angle: str = Form("front"),     # front, rear, left, right
+    angle: str = Form("front"),     # front, rear, left, right, interior
     file: UploadFile = File(...),
-    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"])),
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
     """
-    Upload a vehicle inspection photograph (front, rear, left, right),
+    Upload a vehicle inspection photograph (front, rear, left, right, interior),
     automatically run AI damage detection, and record findings in the database.
     """
     ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Valet ticket not found.")
-    if current_user["role"] == "customer" and ticket.customer_id != int(current_user["sub"]):
-        raise HTTPException(status_code=403, detail="Unauthorized access to this ticket.")
 
     # Validate file extension
-    ext = Path(file.filename).suffix.lower()
+    ext = Path(file.filename or "photo.jpg").suffix.lower() or ".jpg"
     if ext not in [".jpg", ".jpeg", ".png", ".webp"]:
         raise HTTPException(status_code=400, detail="Invalid image format. Allowed: JPG, PNG, WEBP.")
 
@@ -55,9 +53,10 @@ async def upload_inspection_image(
 
     static_file_path = f"/{settings.UPLOAD_DIR}/{filename}"
 
-    # 1. Save Image Record
+    # 1. Save Image Record linked to both ticket and vehicle
     img_record = VehicleImage(
         ticket_id=ticket.id,
+        vehicle_id=ticket.vehicle_id,
         phase=phase,
         angle=angle,
         file_path=static_file_path,
@@ -121,10 +120,25 @@ async def upload_inspection_image(
             "damages": []
         }
 
+@router.delete("/image/{image_id}")
+def delete_inspection_image(
+    image_id: int,
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Delete an inspection photo before/after submission."""
+    img = db.query(VehicleImage).filter(VehicleImage.id == image_id).first()
+    if not img:
+        raise HTTPException(status_code=404, detail="Image not found.")
+    db.delete(img)
+    db.commit()
+    return {"message": "Photo removed."}
+
+
 @router.get("/ticket/{ticket_id}")
 def get_ticket_inspection_report(
     ticket_id: int,
-    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"])),
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
     """Retrieve full visual inspection records, uploaded images, and damage assessments for a ticket."""

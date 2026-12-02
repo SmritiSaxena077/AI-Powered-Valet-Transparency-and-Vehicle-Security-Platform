@@ -1,142 +1,200 @@
 import 'package:flutter/material.dart';
 
 class AppTheme {
-  // Primary Palette
-  static const Color darkNavy = Color(0xFF0F172A);
-  static const Color slateNavy = Color(0xFF1E293B);
+  // Professional Dark Navy & Blue Operations Palette
+  static const Color bgCanvas = Color(0xFF070D1A);
+  static const Color darkNavy = Color(0xFF0B1325);
+  static const Color surfaceCard = Color(0xFF111A2E);
+  static const Color surfaceElevated = Color(0xFF18243E);
+  static const Color borderNavy = Color(0xFF233354);
+
   static const Color electricBlue = Color(0xFF2563EB);
   static const Color skyBlue = Color(0xFF38BDF8);
-  static const Color softBlueWash = Color(0xFFEFF6FF);
-  static const Color iceBlue = Color(0xFFE0F2FE);
-  static const Color borderLight = Color(0xFFE2E8F0);
-  static const Color bgCanvas = Color(0xFFF8FAFC);
-  static const Color pureWhite = Colors.white;
+  static const Color softBlueTint = Color(0xFF1D355E);
 
-  // Status & Accents
+  // Status Colors
   static const Color emeraldGreen = Color(0xFF10B981);
-  static const Color alertCoral = Color(0xFFEF4444);
-  static const Color softRedWash = Color(0xFFFEE2E2);
   static const Color amberWarning = Color(0xFFF59E0B);
-  static const Color textPrimary = Color(0xFF0F172A);
-  static const Color textMuted = Color(0xFF64748B);
-  static const Color textLight = Color(0xFF94A3B8);
+  static const Color alertCoral = Color(0xFFEF4444);
+
+  // Typography Colors
+  static const Color textPrimary = Color(0xFFF8FAFC);
+  static const Color textSecondary = Color(0xFFCBD5E1);
+  static const Color textMuted = Color(0xFF94A3B8);
 
   // Gradients
   static const LinearGradient pageBackgroundGradient = LinearGradient(
     begin: Alignment.topCenter,
     end: Alignment.bottomCenter,
     colors: [
-      Color(0xFFEBF4FF),
-      Color(0xFFF8FAFC),
-      Color(0xFFFFFFFF),
+      Color(0xFF0B152B),
+      Color(0xFF070D1A),
     ],
-    stops: [0.0, 0.45, 1.0],
   );
 
-  static const LinearGradient headerGradient = LinearGradient(
+  static const LinearGradient heroCardGradient = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
     colors: [
-      Color(0xFFDBEAFE),
-      Color(0xFFEFF6FF),
-      Color(0xFFFFFFFF),
+      Color(0xFF172554),
+      Color(0xFF111A2E),
     ],
   );
 
-  static const LinearGradient alertHeroGradient = LinearGradient(
-    begin: Alignment.topLeft,
-    end: Alignment.bottomRight,
-    colors: [
-      Color(0xFFFEE2E2),
-      Color(0xFFFFF1F2),
-      Color(0xFFFFFFFF),
-    ],
-  );
-
-  // Soft Card Shadow
   static List<BoxShadow> get cardShadow => [
-        const BoxShadow(
-          color: Color(0x0A0F172A),
-          blurRadius: 18,
-          offset: Offset(0, 6),
+        BoxShadow(
+          color: Colors.black.withValues(alpha: 0.28),
+          blurRadius: 16,
+          offset: const Offset(0, 6),
         ),
       ];
 
-  static List<BoxShadow> get elevatedShadow => [
-        const BoxShadow(
-          color: Color(0x140F172A),
-          blurRadius: 24,
-          offset: Offset(0, 10),
-        ),
-      ];
+  static Color statusColor(String status) {
+    switch (status.toLowerCase()) {
+      case 'parked':
+      case 'checked_in':
+      case 'available':
+      case 'active':
+        return emeraldGreen;
+      case 'retrieval_requested':
+      case 'queued':
+        return amberWarning;
+      case 'in_retrieval':
+      case 'preparing':
+      case 'fetching':
+      case 'assigned':
+        return skyBlue;
+      case 'ready_for_pickup':
+      case 'ready':
+        return const Color(0xFF34D399);
+      case 'completed':
+      case 'delivered':
+        return const Color(0xFF818CF8);
+      case 'occupied':
+      case 'maintenance':
+        return alertCoral;
+      default:
+        return textMuted;
+    }
+  }
 
-  static ThemeData get lightTheme {
+  static String statusLabel(String status) {
+    switch (status.toLowerCase()) {
+      case 'parked':
+        return 'PARKED';
+      case 'checked_in':
+        return 'CHECKED IN';
+      case 'retrieval_requested':
+      case 'queued':
+        return 'PICKUP REQUESTED';
+      case 'in_retrieval':
+      case 'preparing':
+      case 'fetching':
+      case 'assigned':
+        return 'PREPARING';
+      case 'ready_for_pickup':
+      case 'ready':
+        return 'READY FOR PICKUP';
+      case 'completed':
+      case 'delivered':
+        return 'HANDED OVER';
+      default:
+        return status.toUpperCase();
+    }
+  }
+
+  static ThemeData get navyTheme {
     return ThemeData(
       useMaterial3: true,
-      brightness: Brightness.light,
+      brightness: Brightness.dark,
       scaffoldBackgroundColor: bgCanvas,
       primaryColor: electricBlue,
-      colorScheme: const ColorScheme.light(
+      colorScheme: const ColorScheme.dark(
         primary: electricBlue,
-        secondary: darkNavy,
-        surface: pureWhite,
-        onPrimary: pureWhite,
+        secondary: skyBlue,
+        surface: surfaceCard,
+        onPrimary: Colors.white,
         onSurface: textPrimary,
       ),
       fontFamily: 'Roboto',
       appBarTheme: const AppBarTheme(
-        backgroundColor: Colors.transparent,
+        backgroundColor: darkNavy,
         elevation: 0,
         centerTitle: false,
-        iconTheme: IconThemeData(color: darkNavy),
+        iconTheme: IconThemeData(color: textPrimary),
         titleTextStyle: TextStyle(
-          color: darkNavy,
+          color: textPrimary,
           fontSize: 18,
           fontWeight: FontWeight.w700,
         ),
       ),
       cardTheme: CardThemeData(
-        color: pureWhite,
+        color: surfaceCard,
         elevation: 0,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(20),
-          side: const BorderSide(color: borderLight, width: 1),
+          borderRadius: BorderRadius.circular(18),
+          side: const BorderSide(color: borderNavy, width: 1),
         ),
       ),
       elevatedButtonTheme: ElevatedButtonThemeData(
         style: ElevatedButton.styleFrom(
-          backgroundColor: darkNavy,
-          foregroundColor: pureWhite,
+          backgroundColor: electricBlue,
+          foregroundColor: Colors.white,
           elevation: 0,
-          padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 24),
+          padding: const EdgeInsets.symmetric(vertical: 15, horizontal: 20),
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(14),
           ),
           textStyle: const TextStyle(
             fontSize: 15,
             fontWeight: FontWeight.w700,
-            letterSpacing: 0.2,
+          ),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: skyBlue,
+          side: const BorderSide(color: borderNavy),
+          padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 16),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
           ),
         ),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: pureWhite,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+        fillColor: darkNavy,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 15),
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(16),
-          borderSide: const BorderSide(color: borderLight),
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: borderNavy),
         ),
         enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(16),
-          borderSide: const BorderSide(color: borderLight),
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: borderNavy),
         ),
         focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(16),
-          borderSide: const BorderSide(color: electricBlue, width: 1.5),
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: skyBlue, width: 1.5),
         ),
-        hintStyle: const TextStyle(color: textLight, fontSize: 14),
+        hintStyle: const TextStyle(color: textMuted, fontSize: 14),
         labelStyle: const TextStyle(color: textMuted, fontSize: 14),
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        backgroundColor: darkNavy,
+        indicatorColor: electricBlue.withValues(alpha: 0.24),
+        labelTextStyle: WidgetStateProperty.resolveWith(
+          (states) => TextStyle(
+            fontSize: 11,
+            fontWeight: states.contains(WidgetState.selected) ? FontWeight.w700 : FontWeight.w500,
+            color: states.contains(WidgetState.selected) ? skyBlue : textMuted,
+          ),
+        ),
+        iconTheme: WidgetStateProperty.resolveWith(
+          (states) => IconThemeData(
+            color: states.contains(WidgetState.selected) ? skyBlue : textMuted,
+          ),
+        ),
       ),
     );
   }

@@ -20,6 +20,7 @@ from app.routes.retrieval_routes import router as retrieval_router
 from app.routes.prediction_routes import router as prediction_router
 from app.routes.admin_routes import router as admin_router
 from app.routes.notification_routes import router as notification_router
+from app.routes.public_ticket_routes import router as public_ticket_router
 
 # Initialize FastAPI application
 app = FastAPI(
@@ -62,6 +63,7 @@ app.include_router(retrieval_router)
 app.include_router(prediction_router)
 app.include_router(admin_router)
 app.include_router(notification_router)
+app.include_router(public_ticket_router)
 
 @app.on_event("startup")
 def on_startup():

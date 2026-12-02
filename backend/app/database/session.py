@@ -26,6 +26,7 @@ def get_engine():
                 postgres_url,
                 pool_pre_ping=True,
                 pool_recycle=300,
+                connect_args={"connect_timeout": 5},
             )
             with pg_engine.connect() as conn:
                 conn.execute(text("SELECT 1"))

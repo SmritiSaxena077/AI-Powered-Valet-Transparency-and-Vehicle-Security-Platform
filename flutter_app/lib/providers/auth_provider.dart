@@ -21,7 +21,7 @@ class AuthUser {
       userId: json['user_id'] ?? 0,
       fullName: json['full_name'] ?? '',
       email: json['email'] ?? '',
-      role: json['role'] ?? 'customer',
+      role: json['role'] ?? 'valet_staff',
     );
   }
 
@@ -47,7 +47,11 @@ class AuthProvider extends ChangeNotifier {
   AuthUser? get user => _user;
   String? get token => _token;
   bool get isLoading => _isLoading;
-  bool get isAuthenticated => _token != null && _user != null;
+  bool get isStaffOrAdmin =>
+      _user != null && (_user!.role == 'valet_staff' || _user!.role == 'admin');
+  bool get isAuthenticated => _token != null && isStaffOrAdmin;
+  bool get isAdmin => _user?.role == 'admin';
+  bool get isStaff => _user?.role == 'valet_staff';
   bool get initialized => _initialized;
   bool get onboardingComplete => _onboardingComplete;
 
@@ -57,9 +61,16 @@ class AuthProvider extends ChangeNotifier {
     final savedToken = prefs.getString(_tokenKey);
     final savedUser = prefs.getString(_userKey);
     if (savedToken != null && savedUser != null) {
-      _token = savedToken;
-      _user = AuthUser.fromJson(jsonDecode(savedUser));
-      ApiService.setToken(_token);
+      final parsed = AuthUser.fromJson(jsonDecode(savedUser));
+      if (parsed.role == 'valet_staff' || parsed.role == 'admin') {
+        _token = savedToken;
+        _user = parsed;
+        ApiService.setToken(_token);
+      } else {
+        // Clear any legacy customer session
+        await prefs.remove(_tokenKey);
+        await prefs.remove(_userKey);
+      }
     }
     _initialized = true;
     notifyListeners();
@@ -77,30 +88,12 @@ class AuthProvider extends ChangeNotifier {
     notifyListeners();
     try {
       final res = await ApiService.login(email, password);
-      await _saveSession(res);
-    } finally {
-      _isLoading = false;
-      notifyListeners();
-    }
-  }
-
-  Future<void> register({
-    required String fullName,
-    required String email,
-    required String phone,
-    required String password,
-    String role = 'customer',
-  }) async {
-    _isLoading = true;
-    notifyListeners();
-    try {
-      final res = await ApiService.register(
-        fullName: fullName,
-        email: email,
-        phone: phone,
-        password: password,
-        role: role,
-      );
+      final role = (res['role'] ?? '').toString();
+      if (role != 'valet_staff' && role != 'admin') {
+        throw Exception(
+          'Access restricted to Valet Staff and Management accounts only.',
+        );
+      }
       await _saveSession(res);
     } finally {
       _isLoading = false;

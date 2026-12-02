@@ -92,7 +92,7 @@ def record_gps_telemetry(
 def get_ticket_gps_history(
     ticket_id: int,
     limit: int = Query(50, ge=1, le=200),
-    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"])),
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
     """Fetches GPS trail history for interactive Leaflet map rendering."""
@@ -217,7 +217,7 @@ def assign_gps_device(
 @router.get("/ticket/{ticket_id}/latest")
 def get_latest_phone_location(
     ticket_id: int,
-    current_user: dict = Depends(require_roles(["customer", "valet_staff", "admin"])),
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
     """Returns latest phone-reported location, last update timestamp, and tracking health."""

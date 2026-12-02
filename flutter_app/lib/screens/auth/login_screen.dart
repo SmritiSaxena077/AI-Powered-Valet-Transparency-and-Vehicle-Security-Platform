@@ -5,7 +5,6 @@ import '../../core/app_theme.dart';
 import '../../providers/auth_provider.dart';
 import '../../services/api_service.dart';
 import '../tracking/vehicle_gps_tracker_screen.dart';
-import 'register_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -14,23 +13,16 @@ class LoginScreen extends StatefulWidget {
   State<LoginScreen> createState() => _LoginScreenState();
 }
 
-class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStateMixin {
+class _LoginScreenState extends State<LoginScreen> {
   final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
   bool _obscure = true;
   String? _error;
-  bool? _serverOnline; // null = waking/checking, true = ready, false = unreachable
-  late AnimationController _animCtrl;
-  late Animation<double> _fadeAnim;
+  bool? _serverOnline; // null = checking, true = online, false = offline
 
   @override
   void initState() {
     super.initState();
-    _animCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 700),
-    )..forward();
-    _fadeAnim = CurvedAnimation(parent: _animCtrl, curve: Curves.easeOut);
     _wakeServer();
   }
 
@@ -44,7 +36,6 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
   void dispose() {
     _emailCtrl.dispose();
     _passCtrl.dispose();
-    _animCtrl.dispose();
     super.dispose();
   }
 
@@ -54,7 +45,7 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
     final pass = demoPass ?? _passCtrl.text;
 
     if (email.isEmpty || pass.isEmpty) {
-      setState(() => _error = 'Please enter email and password.');
+      setState(() => _error = 'Please enter staff or management credentials.');
       return;
     }
 
@@ -74,15 +65,18 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
     await showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: Colors.white,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        backgroundColor: AppTheme.surfaceCard,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: const BorderSide(color: AppTheme.borderNavy),
+        ),
         title: const Row(
           children: [
-            Icon(Icons.settings_ethernet, color: AppTheme.darkNavy),
+            Icon(Icons.settings_ethernet, color: AppTheme.skyBlue),
             SizedBox(width: 8),
             Text(
               'Backend & Maps Config',
-              style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: AppTheme.darkNavy),
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: AppTheme.textPrimary),
             ),
           ],
         ),
@@ -141,11 +135,6 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
             child: const Text('Reset Default', style: TextStyle(color: AppTheme.textMuted)),
           ),
           ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.darkNavy,
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-            ),
             onPressed: () async {
               await ApiConfig.setCustomUrl(ctrl.text);
               await ApiConfig.setGoogleMapsKey(mapsCtrl.text);
@@ -169,99 +158,97 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
           gradient: AppTheme.pageBackgroundGradient,
         ),
         child: SafeArea(
-          child: FadeTransition(
-            opacity: _fadeAnim,
-            child: Center(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 420),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      // Header Row
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Row(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // Brand Header
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Expanded(
+                          child: Row(
                             children: [
                               Container(
-                                width: 44,
-                                height: 44,
+                                width: 48,
+                                height: 48,
                                 decoration: BoxDecoration(
-                                  color: AppTheme.darkNavy,
+                                  gradient: const LinearGradient(
+                                    colors: [AppTheme.electricBlue, Color(0xFF1D4ED8)],
+                                  ),
                                   borderRadius: BorderRadius.circular(14),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: AppTheme.darkNavy.withOpacity(0.18),
-                                      blurRadius: 10,
-                                      offset: const Offset(0, 4),
-                                    ),
-                                  ],
+                                  boxShadow: AppTheme.cardShadow,
                                 ),
                                 child: const Icon(
                                   Icons.directions_car_filled_rounded,
                                   color: Colors.white,
-                                  size: 24,
+                                  size: 26,
                                 ),
                               ),
                               const SizedBox(width: 12),
-                              const Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'AI Valet',
-                                    style: TextStyle(
-                                      fontSize: 22,
-                                      fontWeight: FontWeight.w800,
-                                      color: AppTheme.darkNavy,
-                                      letterSpacing: -0.3,
+                              const Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      'AI Valet Pro',
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 22,
+                                        fontWeight: FontWeight.w800,
+                                        color: AppTheme.textPrimary,
+                                      ),
                                     ),
-                                  ),
-                                  Text(
-                                    'Smart. Secure. Transparent.',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: AppTheme.textMuted,
-                                      fontWeight: FontWeight.w500,
+                                    Text(
+                                      'Valet Staff & Management Console',
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: AppTheme.skyBlue,
+                                        fontWeight: FontWeight.w600,
+                                      ),
                                     ),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
                             ],
                           ),
-                          IconButton(
-                            tooltip: 'Configure Backend URL',
-                            style: IconButton.styleFrom(
-                              backgroundColor: Colors.white,
-                              elevation: 1,
-                              shadowColor: Colors.black.withOpacity(0.08),
-                            ),
-                            onPressed: _showServerConfigDialog,
-                            icon: const Icon(Icons.settings_outlined, color: AppTheme.slateNavy),
+                        ),
+                        const SizedBox(width: 8),
+                        IconButton(
+                          tooltip: 'Configure Backend URL',
+                          style: IconButton.styleFrom(
+                            backgroundColor: AppTheme.surfaceCard,
+                            side: const BorderSide(color: AppTheme.borderNavy),
                           ),
-                        ],
-                      ),
-                      const SizedBox(height: 14),
+                          onPressed: _showServerConfigDialog,
+                          icon: const Icon(Icons.settings_outlined, color: AppTheme.textSecondary),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
 
-                      // Live Server Status Pill
-                      Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    // Server Health Status Chip
+                    Row(
+                      children: [
+                        InkWell(
+                          onTap: _wakeServer,
+                          borderRadius: BorderRadius.circular(20),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                             decoration: BoxDecoration(
-                              color: _serverOnline == true
-                                  ? const Color(0xFFECFDF5)
-                                  : _serverOnline == false
-                                      ? AppTheme.softRedWash
-                                      : AppTheme.softBlueWash,
+                              color: AppTheme.surfaceCard,
                               borderRadius: BorderRadius.circular(20),
                               border: Border.all(
                                 color: _serverOnline == true
-                                    ? AppTheme.emeraldGreen.withValues(alpha: 0.4)
+                                    ? AppTheme.emeraldGreen.withValues(alpha: 0.45)
                                     : _serverOnline == false
-                                        ? AppTheme.alertCoral.withValues(alpha: 0.3)
-                                        : AppTheme.skyBlue.withValues(alpha: 0.4),
+                                        ? AppTheme.alertCoral.withValues(alpha: 0.45)
+                                        : AppTheme.skyBlue.withValues(alpha: 0.45),
                               ),
                             ),
                             child: Row(
@@ -278,14 +265,14 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                                       ? AppTheme.emeraldGreen
                                       : _serverOnline == false
                                           ? AppTheme.alertCoral
-                                          : AppTheme.electricBlue,
+                                          : AppTheme.skyBlue,
                                 ),
                                 const SizedBox(width: 6),
                                 Text(
                                   _serverOnline == true
                                       ? 'Cloud Server Online'
                                       : _serverOnline == false
-                                          ? 'Server Unreachable (Tap ⚙️)'
+                                          ? 'Server Offline (Tap to Retry)'
                                           : 'Waking up cloud server...',
                                   style: TextStyle(
                                     fontSize: 11,
@@ -294,81 +281,70 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                                         ? AppTheme.emeraldGreen
                                         : _serverOnline == false
                                             ? AppTheme.alertCoral
-                                            : AppTheme.electricBlue,
+                                            : AppTheme.skyBlue,
                                   ),
                                 ),
                               ],
                             ),
                           ),
-                        ],
-                      ),
-                      const SizedBox(height: 14),
-
-                      // Sign In Card
-                      Container(
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(24),
-                          border: Border.all(color: AppTheme.borderLight),
-                          boxShadow: AppTheme.cardShadow,
                         ),
-                        padding: const EdgeInsets.all(24),
+                      ],
+                    ),
+                    const SizedBox(height: 18),
+
+                    // Staff & Management Login Card
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(22),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             const Text(
-                              'Sign In',
+                              'Operations Sign In',
                               style: TextStyle(
-                                fontSize: 22,
+                                fontSize: 20,
                                 fontWeight: FontWeight.w800,
-                                color: AppTheme.darkNavy,
+                                color: AppTheme.textPrimary,
                               ),
                             ),
                             const SizedBox(height: 4),
                             const Text(
-                              'Enter your credentials to manage your vehicle',
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: AppTheme.textMuted,
-                              ),
+                              'Authorized Valet Staff & Management access only',
+                              style: TextStyle(fontSize: 12.5, color: AppTheme.textMuted),
                             ),
-                            const SizedBox(height: 20),
+                            const SizedBox(height: 18),
 
                             if (_error != null) ...[
                               Container(
                                 padding: const EdgeInsets.all(12),
                                 decoration: BoxDecoration(
-                                  color: AppTheme.softRedWash,
+                                  color: AppTheme.alertCoral.withValues(alpha: 0.14),
                                   borderRadius: BorderRadius.circular(12),
-                                  border: Border.all(color: AppTheme.alertCoral.withOpacity(0.3)),
+                                  border: Border.all(color: AppTheme.alertCoral.withValues(alpha: 0.4)),
                                 ),
                                 child: Row(
                                   children: [
-                                    const Icon(Icons.error_outline, color: AppTheme.alertCoral, size: 20),
+                                    const Icon(Icons.error_outline, color: AppTheme.alertCoral, size: 18),
                                     const SizedBox(width: 8),
                                     Expanded(
                                       child: Text(
                                         _error!,
-                                        style: const TextStyle(
-                                          color: AppTheme.alertCoral,
-                                          fontSize: 13,
-                                          fontWeight: FontWeight.w500,
-                                        ),
+                                        style: const TextStyle(color: AppTheme.alertCoral, fontSize: 12.5),
                                       ),
                                     ),
                                   ],
                                 ),
                               ),
-                              const SizedBox(height: 16),
+                              const SizedBox(height: 14),
                             ],
 
                             TextField(
                               controller: _emailCtrl,
                               keyboardType: TextInputType.emailAddress,
                               decoration: const InputDecoration(
-                                labelText: 'Email Address',
-                                hintText: 'name@example.com',
-                                prefixIcon: Icon(Icons.mail_outline_rounded, size: 20),
+                                labelText: 'Work Email',
+                                hintText: 'staff@valetai.com',
+                                prefixIcon: Icon(Icons.badge_outlined, size: 20),
                               ),
                             ),
                             const SizedBox(height: 14),
@@ -389,20 +365,10 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                                 ),
                               ),
                             ),
-                            const SizedBox(height: 22),
+                            const SizedBox(height: 20),
 
                             ElevatedButton(
                               onPressed: loading ? null : () => _submit(),
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: AppTheme.darkNavy,
-                                foregroundColor: Colors.white,
-                                padding: const EdgeInsets.symmetric(vertical: 16),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(16),
-                                ),
-                                elevation: 2,
-                                shadowColor: AppTheme.darkNavy.withOpacity(0.2),
-                              ),
                               child: loading
                                   ? const Row(
                                       mainAxisAlignment: MainAxisAlignment.center,
@@ -410,77 +376,32 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                                         SizedBox(
                                           height: 18,
                                           width: 18,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                            color: Colors.white,
-                                          ),
+                                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
                                         ),
                                         SizedBox(width: 10),
-                                        Text(
-                                          'Connecting...',
-                                          style: TextStyle(
-                                            fontSize: 15,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
+                                        Text('Signing In...'),
                                       ],
                                     )
-                                  : const Text(
-                                      'Sign In',
-                                      style: TextStyle(
-                                        fontSize: 16,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
+                                  : const Text('Sign In'),
                             ),
                             if (loading && _serverOnline != true) ...[
                               const SizedBox(height: 10),
                               const Text(
-                                'Waking up cloud server — first connection may take ~45 seconds.',
+                                'Waking up cloud server — first connection may take ~45s.',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
                               ),
                             ],
-                            const SizedBox(height: 14),
-
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                const Text(
-                                  "Don't have an account? ",
-                                  style: TextStyle(fontSize: 13, color: AppTheme.textMuted),
-                                ),
-                                GestureDetector(
-                                  onTap: () {
-                                    Navigator.push(
-                                      context,
-                                      MaterialPageRoute(builder: (_) => const RegisterScreen()),
-                                    );
-                                  },
-                                  child: const Text(
-                                    'Register',
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w700,
-                                      color: AppTheme.electricBlue,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
                           ],
                         ),
                       ),
-                      const SizedBox(height: 24),
+                    ),
+                    const SizedBox(height: 18),
 
-                      // Demo Evaluation Section
-                      Container(
-                        padding: const EdgeInsets.all(18),
-                        decoration: BoxDecoration(
-                          color: Colors.white.withOpacity(0.85),
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: AppTheme.borderLight),
-                        ),
+                    // Role-Based Demo Access (Staff & Management only — zero customer login)
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
                         child: Column(
                           children: [
                             const Row(
@@ -489,9 +410,9 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                                 Icon(Icons.flash_on_rounded, size: 16, color: AppTheme.amberWarning),
                                 SizedBox(width: 6),
                                 Text(
-                                  'One-Click Instant Demo Login',
+                                  'Quick Role Access',
                                   style: TextStyle(
-                                    color: AppTheme.slateNavy,
+                                    color: AppTheme.textSecondary,
                                     fontSize: 12,
                                     fontWeight: FontWeight.w700,
                                   ),
@@ -502,35 +423,22 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                             Row(
                               children: [
                                 Expanded(
-                                  child: _DemoButton(
-                                    label: 'Customer',
-                                    icon: Icons.person_rounded,
-                                    color: AppTheme.electricBlue,
-                                    onTap: loading
-                                        ? null
-                                        : () => _submit('john@example.com', 'customer123'),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: _DemoButton(
+                                  child: _RoleLoginButton(
                                     label: 'Valet Staff',
-                                    icon: Icons.badge_rounded,
-                                    color: const Color(0xFF6366F1),
-                                    onTap: loading
-                                        ? null
-                                        : () => _submit('staff@valetai.com', 'staff123'),
+                                    subtitle: 'Check-In & Pickups',
+                                    icon: Icons.directions_car_rounded,
+                                    color: AppTheme.skyBlue,
+                                    onTap: loading ? null : () => _submit('staff@valetai.com', 'staff123'),
                                   ),
                                 ),
-                                const SizedBox(width: 8),
+                                const SizedBox(width: 10),
                                 Expanded(
-                                  child: _DemoButton(
-                                    label: 'Admin',
+                                  child: _RoleLoginButton(
+                                    label: 'Management',
+                                    subtitle: 'Reports & Control',
                                     icon: Icons.admin_panel_settings_rounded,
-                                    color: const Color(0xFF0F766E),
-                                    onTap: loading
-                                        ? null
-                                        : () => _submit('admin@valetai.com', 'admin123'),
+                                    color: AppTheme.emeraldGreen,
+                                    onTap: loading ? null : () => _submit('admin@valetai.com', 'admin123'),
                                   ),
                                 ),
                               ],
@@ -538,32 +446,26 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                           ],
                         ),
                       ),
-                      const SizedBox(height: 16),
+                    ),
+                    const SizedBox(height: 14),
 
-                      // Dedicated Phone GPS Tracker Mode Button
-                      OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          backgroundColor: Colors.white,
-                          foregroundColor: AppTheme.darkNavy,
-                          side: const BorderSide(color: AppTheme.skyBlue, width: 1.2),
-                          padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                        ),
-                        onPressed: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(builder: (_) => const VehicleGpsTrackerScreen()),
-                          );
-                        },
-                        icon: const Icon(Icons.satellite_alt_rounded, color: AppTheme.electricBlue),
-                        label: const Text(
-                          '📱 Open Vehicle GPS Beacon Mode',
-                          style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                    ],
-                  ),
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(builder: (_) => const VehicleGpsTrackerScreen()),
+                        );
+                      },
+                      icon: const Icon(Icons.satellite_alt_rounded, size: 18),
+                      label: const Text('Vehicle GPS Beacon Mode'),
+                    ),
+                    const SizedBox(height: 10),
+                    const Text(
+                      'Customers do not require login — they receive a web ticket via SMS/WhatsApp.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -574,14 +476,16 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
   }
 }
 
-class _DemoButton extends StatelessWidget {
+class _RoleLoginButton extends StatelessWidget {
   final String label;
+  final String subtitle;
   final IconData icon;
   final Color color;
   final VoidCallback? onTap;
 
-  const _DemoButton({
+  const _RoleLoginButton({
     required this.label,
+    required this.subtitle,
     required this.icon,
     required this.color,
     required this.onTap,
@@ -590,25 +494,28 @@ class _DemoButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: color.withOpacity(0.08),
-      borderRadius: BorderRadius.circular(12),
+      color: color.withValues(alpha: 0.12),
+      borderRadius: BorderRadius.circular(14),
       child: InkWell(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(14),
         onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: color.withValues(alpha: 0.35)),
+          ),
           child: Column(
             children: [
-              Icon(icon, size: 20, color: color),
-              const SizedBox(height: 4),
+              Icon(icon, size: 22, color: color),
+              const SizedBox(height: 5),
               Text(
                 label,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  color: color,
-                ),
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: color),
+              ),
+              Text(
+                subtitle,
+                style: const TextStyle(fontSize: 10, color: AppTheme.textMuted),
               ),
             ],
           ),

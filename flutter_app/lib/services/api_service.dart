@@ -111,50 +111,101 @@ class ApiService {
     );
   }
 
-  // ---- Auth ----
+  static Future<dynamic> delete(String path) async {
+    final uri = Uri.parse('${ApiConfig.baseUrl}$path');
+    return _execute(() => http.delete(uri, headers: _headers(jsonBody: false)));
+  }
+
+  // ---- Auth (Valet Staff & Management only) ----
   static Future<Map<String, dynamic>> login(String email, String password) async {
     final data = await post('/auth/login', body: {'email': email, 'password': password});
     return Map<String, dynamic>.from(data);
   }
 
-  static Future<Map<String, dynamic>> register({
-    required String fullName,
-    required String email,
-    required String phone,
-    required String password,
-    String role = 'customer',
+  // ---- Staff Vehicle Registration & Tickets ----
+  static Future<Map<String, dynamic>> registerVehicle({
+    required String customerName,
+    required String customerPhone,
+    required String licensePlate,
+    required String brand,
+    required String model,
+    required String color,
+    required int slotId,
+    String vehicleType = 'Sedan',
+    String? notes,
   }) async {
-    final data = await post('/auth/register', body: {
-      'full_name': fullName,
-      'email': email,
-      'phone': phone,
-      'password': password,
-      'role': role,
+    final data = await post('/tickets/register-vehicle', body: {
+      'customer_name': customerName,
+      'customer_phone': customerPhone,
+      'license_plate': licensePlate,
+      'brand': brand,
+      'model': model,
+      'color': color,
+      'vehicle_type': vehicleType,
+      'slot_id': slotId,
+      'notes': notes,
     });
     return Map<String, dynamic>.from(data);
   }
 
-  // ---- Vehicles ----
-  static Future<List<dynamic>> getVehicles() async {
-    return List<dynamic>.from(await get('/vehicles'));
+  static Future<Map<String, dynamic>> uploadInspectionPhoto({
+    required int ticketId,
+    required String filePath,
+    required String angle,
+    String phase = 'check_in',
+  }) async {
+    final uri = Uri.parse('${ApiConfig.baseUrl}/inspection/upload/$ticketId');
+    final req = http.MultipartRequest('POST', uri);
+    if (_token != null && _token!.isNotEmpty) {
+      req.headers['Authorization'] = 'Bearer $_token';
+    }
+    req.fields['phase'] = phase;
+    req.fields['angle'] = angle;
+    req.files.add(await http.MultipartFile.fromPath('file', filePath));
+    final streamed = await req.send().timeout(_requestTimeout);
+    final resp = await http.Response.fromStream(streamed);
+    return Map<String, dynamic>.from(_handleResponse(resp));
   }
 
-  static Future<Map<String, dynamic>> createVehicle(Map<String, dynamic> body) async {
-    return Map<String, dynamic>.from(await post('/vehicles', body: body));
+  static Future<Map<String, dynamic>> getInspectionReport(int ticketId) async {
+    return Map<String, dynamic>.from(await get('/inspection/ticket/$ticketId'));
   }
 
-  // ---- Tickets ----
-  static Future<List<dynamic>> getTickets({String? status}) async {
-    final q = status != null ? '?status_filter=$status' : '';
-    return List<dynamic>.from(await get('/tickets$q'));
+  static Future<List<dynamic>> getTickets({
+    String? status,
+    String? search,
+    bool activeOnly = false,
+  }) async {
+    final params = <String>[];
+    if (status != null && status.isNotEmpty) params.add('status_filter=${Uri.encodeComponent(status)}');
+    if (search != null && search.trim().isNotEmpty) params.add('search=${Uri.encodeComponent(search.trim())}');
+    if (activeOnly) params.add('active_only=true');
+    final qs = params.isEmpty ? '' : '?${params.join('&')}';
+    return List<dynamic>.from(await get('/tickets$qs'));
   }
 
-  static Future<Map<String, dynamic>> createTicket(Map<String, dynamic> body) async {
-    return Map<String, dynamic>.from(await post('/tickets', body: body));
+  static Future<List<dynamic>> getTicketHistory({String? search}) async {
+    final qs = (search != null && search.trim().isNotEmpty)
+        ? '?search=${Uri.encodeComponent(search.trim())}'
+        : '';
+    return List<dynamic>.from(await get('/tickets/history$qs'));
   }
 
   static Future<Map<String, dynamic>> getTicketQr(String uuidOrId) async {
     return Map<String, dynamic>.from(await get('/tickets/$uuidOrId/qr'));
+  }
+
+  static Future<Map<String, dynamic>> sendTicketLink({
+    required int ticketId,
+    required String channel,
+    String? phone,
+  }) async {
+    return Map<String, dynamic>.from(
+      await post('/tickets/$ticketId/send-ticket', body: {
+        'channel': channel,
+        if (phone != null && phone.isNotEmpty) 'phone': phone,
+      }),
+    );
   }
 
   static Future<Map<String, dynamic>> assignSlot(int ticketId, int slotId) async {
@@ -169,15 +220,47 @@ class ApiService {
     );
   }
 
-  static Future<Map<String, dynamic>> payTicket(int ticketId, {String method = 'upi'}) async {
+  // ---- Parking Zones & Slots ----
+  static Future<List<dynamic>> getParkingZones() async {
+    return List<dynamic>.from(await get('/parking/zones'));
+  }
+
+  static Future<Map<String, dynamic>> createParkingZone({
+    required String code,
+    required String name,
+    required String floorLevel,
+  }) async {
     return Map<String, dynamic>.from(
-      await post('/tickets/$ticketId/pay?payment_method=${Uri.encodeComponent(method)}'),
+      await post('/parking/zones', body: {
+        'code': code,
+        'name': name,
+        'floor_level': floorLevel,
+      }),
     );
   }
 
-  // ---- Parking ----
-  static Future<List<dynamic>> getParkingSlots() async {
-    return List<dynamic>.from(await get('/parking/slots'));
+  static Future<List<dynamic>> getParkingSlots({String? section, String? statusFilter}) async {
+    final params = <String>[];
+    if (section != null && section.isNotEmpty) params.add('section=${Uri.encodeComponent(section)}');
+    if (statusFilter != null && statusFilter.isNotEmpty) params.add('status_filter=${Uri.encodeComponent(statusFilter)}');
+    final qs = params.isEmpty ? '' : '?${params.join('&')}';
+    return List<dynamic>.from(await get('/parking/slots$qs'));
+  }
+
+  static Future<Map<String, dynamic>> createParkingSlot({
+    required String slotNumber,
+    required String section,
+    required String floorLevel,
+    String slotType = 'Standard',
+  }) async {
+    return Map<String, dynamic>.from(
+      await post('/parking/slots', body: {
+        'slot_number': slotNumber,
+        'section': section,
+        'floor_level': floorLevel,
+        'slot_type': slotType,
+      }),
+    );
   }
 
   static Future<Map<String, dynamic>> getParkingStats() async {
@@ -188,13 +271,11 @@ class ApiService {
     return Map<String, dynamic>.from(await put('/parking/slots/$slotId/toggle-status'));
   }
 
-  // ---- Retrieval ----
-  static Future<Map<String, dynamic>> requestRetrieval(int ticketId) async {
-    return Map<String, dynamic>.from(
-      await post('/retrieval/request', body: {'ticket_id': ticketId}),
-    );
+  static Future<Map<String, dynamic>> deleteParkingSlot(int slotId) async {
+    return Map<String, dynamic>.from(await delete('/parking/slots/$slotId'));
   }
 
+  // ---- Retrieval & Handover ----
   static Future<List<dynamic>> getRetrievalQueue() async {
     return List<dynamic>.from(await get('/retrieval/queue'));
   }
@@ -202,6 +283,36 @@ class ApiService {
   static Future<Map<String, dynamic>> updateRetrievalStatus(int requestId, String status) async {
     return Map<String, dynamic>.from(
       await put('/retrieval/$requestId/status?new_status=$status'),
+    );
+  }
+
+  static Future<Map<String, dynamic>> completeHandover({
+    required int requestId,
+    required String method,
+    required String code,
+    String? notes,
+  }) async {
+    return Map<String, dynamic>.from(
+      await post('/retrieval/$requestId/handover', body: {
+        'verification_method': method,
+        'verified_code': code,
+        if (notes != null && notes.isNotEmpty) 'notes': notes,
+      }),
+    );
+  }
+
+  static Future<Map<String, dynamic>> completeDirectHandover({
+    required int ticketId,
+    required String method,
+    required String code,
+    String? notes,
+  }) async {
+    return Map<String, dynamic>.from(
+      await post('/retrieval/ticket/$ticketId/handover', body: {
+        'verification_method': method,
+        'verified_code': code,
+        if (notes != null && notes.isNotEmpty) 'notes': notes,
+      }),
     );
   }
 
@@ -262,24 +373,6 @@ class ApiService {
     );
   }
 
-  // ---- Inspection Approval ----
-  static Future<Map<String, dynamic>> getInspectionDecision(int ticketId) async {
-    return Map<String, dynamic>.from(await get('/inspection/$ticketId/decision'));
-  }
-
-  static Future<Map<String, dynamic>> submitInspectionDecision(
-    int ticketId,
-    String decision, {
-    String notes = '',
-  }) async {
-    return Map<String, dynamic>.from(
-      await post('/inspection/$ticketId/decision', body: {
-        'decision': decision,
-        'notes': notes,
-      }),
-    );
-  }
-
   static Future<List<dynamic>> getSecurityAlerts() async {
     return List<dynamic>.from(await get('/security/alerts'));
   }
@@ -290,7 +383,7 @@ class ApiService {
     );
   }
 
-  // ---- Predictions & Admin ----
+  // ---- Management Reports, Staff & Notifications ----
   static Future<Map<String, dynamic>> estimateRetrieval(Map<String, dynamic> features) async {
     return Map<String, dynamic>.from(await post('/predictions/estimate', body: features));
   }
@@ -299,7 +392,56 @@ class ApiService {
     return Map<String, dynamic>.from(await get('/admin/kpis'));
   }
 
+  static Future<Map<String, dynamic>> getAdminReports(String period) async {
+    return Map<String, dynamic>.from(await get('/admin/reports?period=$period'));
+  }
+
+  static Future<List<dynamic>> getAdminStaff() async {
+    return List<dynamic>.from(await get('/admin/staff'));
+  }
+
+  static Future<Map<String, dynamic>> createAdminStaff({
+    required String fullName,
+    required String email,
+    required String password,
+    String? phoneNumber,
+  }) async {
+    return Map<String, dynamic>.from(
+      await post('/admin/staff', body: {
+        'full_name': fullName,
+        'email': email,
+        'password': password,
+        'phone_number': phoneNumber,
+      }),
+    );
+  }
+
+  static Future<Map<String, dynamic>> updateAdminStaff(
+    int staffId, {
+    String? shiftStatus,
+    bool? isActive,
+  }) async {
+    return Map<String, dynamic>.from(
+      await put('/admin/staff/$staffId', body: {
+        if (shiftStatus != null) 'shift_status': shiftStatus,
+        if (isActive != null) 'is_active': isActive,
+      }),
+    );
+  }
+
+  static Future<List<dynamic>> getAdminHistory({String? search}) async {
+    final qs = (search != null && search.trim().isNotEmpty)
+        ? '?search=${Uri.encodeComponent(search.trim())}'
+        : '';
+    return List<dynamic>.from(await get('/admin/history$qs'));
+  }
+
+  static Future<Map<String, dynamic>> getNotificationsData() async {
+    return Map<String, dynamic>.from(await get('/notifications'));
+  }
+
   static Future<List<dynamic>> getNotifications() async {
-    return List<dynamic>.from(await get('/notifications'));
+    final data = await getNotificationsData();
+    return List<dynamic>.from(data['notifications'] ?? []);
   }
 }
