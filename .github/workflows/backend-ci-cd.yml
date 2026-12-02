@@ -37,7 +37,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Initialize Database & Seed Demo Data
+      - name: Initialize Production Schema
         run: |
           python -m app.database.init_db
 
@@ -45,9 +45,9 @@ jobs:
         run: |
           python -m app.ai_models.retrieval_prediction.model_training
 
-      - name: Run Automated Verification Test Suite
+      - name: Run Automated E2E Verification Suite (20 Test Cases)
         run: |
-          python test_suite.py
+          python tests/test_e2e_pro.py
 
   # -------------------------------------------------------------
   # Job 2: Auto-Deploy to Render on Main Push
