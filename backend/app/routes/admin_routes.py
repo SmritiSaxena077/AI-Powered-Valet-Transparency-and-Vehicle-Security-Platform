@@ -14,6 +14,7 @@ from app.schemas.schemas import (
 )
 from app.core.security import require_roles, get_password_hash
 from app.services.notification_service import NotificationService
+from app.services.supabase_auth_service import SupabaseAuthService
 
 router = APIRouter(prefix="/api/admin", tags=["Management Portal & Reports"])
 
@@ -176,6 +177,14 @@ def create_valet_staff(
     email = payload.email.lower().strip()
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=400, detail="An account with this email already exists.")
+
+    SupabaseAuthService.provision_supabase_user(
+        email=email,
+        password=payload.password,
+        full_name=payload.full_name.strip(),
+        phone=payload.phone_number,
+        role="valet_staff",
+    )
 
     new_user = User(
         email=email,

@@ -1,7 +1,7 @@
 name: ai_valet_app
 description: AI-Powered Valet Transparency and Vehicle Security Platform - Flutter Mobile App
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.1.0+11
 
 environment:
   sdk: '>=3.2.0 <4.0.0'

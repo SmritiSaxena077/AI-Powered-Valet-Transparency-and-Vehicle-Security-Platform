@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../core/api_config.dart';
 
@@ -15,8 +16,11 @@ class ApiException implements Exception {
 
 class ApiService {
   static String? _token;
+  static VoidCallback? onUnauthorized;
   // Render Free Tier cold-start takes ~45-60s after inactivity.
   static const Duration _requestTimeout = Duration(seconds: 75);
+
+  static bool get hasToken => _token != null && _token!.isNotEmpty;
 
   static void setToken(String? token) {
     _token = token;
@@ -66,6 +70,9 @@ class ApiService {
       errMsg = decoded['detail'].toString();
     } else if (decoded is String && decoded.isNotEmpty) {
       errMsg = decoded;
+    }
+    if (response.statusCode == 401 && hasToken && !errMsg.toLowerCase().contains('invalid email')) {
+      onUnauthorized?.call();
     }
     throw ApiException(errMsg, response.statusCode);
   }

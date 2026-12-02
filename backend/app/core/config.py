@@ -17,18 +17,36 @@ class Settings(BaseSettings):
     ALGORITHM: str = os.getenv("ALGORITHM", "HS256")
     ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 1440))
 
-    # Database
+    # Database & Supabase
     DB_DIALECT: str = os.getenv("DB_DIALECT", "sqlite")
     DATABASE_URL: str = os.getenv("DATABASE_URL", "")
     SUPABASE_DB_URL: str = os.getenv("SUPABASE_DB_URL", "")
     SUPABASE_URL: str = os.getenv("SUPABASE_URL", "")
-    SUPABASE_KEY: str = os.getenv("SUPABASE_KEY", "")
+    SUPABASE_KEY: str = os.getenv("SUPABASE_KEY", os.getenv("SUPABASE_ANON_KEY", ""))
+    SUPABASE_SERVICE_ROLE_KEY: str = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    SUPABASE_JWT_SECRET: str = os.getenv("SUPABASE_JWT_SECRET", "")
     MYSQL_HOST: str = os.getenv("MYSQL_HOST", "localhost")
     MYSQL_PORT: int = int(os.getenv("MYSQL_PORT", 3306))
     MYSQL_USER: str = os.getenv("MYSQL_USER", "root")
     MYSQL_PASSWORD: str = os.getenv("MYSQL_PASSWORD", "password")
     MYSQL_DATABASE: str = os.getenv("MYSQL_DATABASE", "ai_valet_db")
     SQLITE_DB_PATH: str = os.getenv("SQLITE_DB_PATH", "ai_valet.db")
+
+    @property
+    def RESOLVED_SUPABASE_URL(self) -> str:
+        if self.SUPABASE_URL.strip():
+            return self.SUPABASE_URL.strip().rstrip("/")
+        # Auto-derive https://<ref>.supabase.co from Supabase pooler URL if available
+        db_url = self.DATABASE_URL or self.SUPABASE_DB_URL
+        if "postgres." in db_url and "supabase" in db_url:
+            try:
+                after_proto = db_url.split("postgres.", 1)[1]
+                project_ref = after_proto.split(":", 1)[0].split("@", 1)[0].strip()
+                if project_ref:
+                    return f"https://{project_ref}.supabase.co"
+            except Exception:
+                pass
+        return ""
 
     @property
     def POSTGRES_URL(self) -> str:

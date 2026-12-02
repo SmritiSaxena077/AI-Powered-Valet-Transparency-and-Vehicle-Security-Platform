@@ -56,6 +56,7 @@ class AuthProvider extends ChangeNotifier {
   bool get onboardingComplete => _onboardingComplete;
 
   Future<void> loadSession() async {
+    ApiService.onUnauthorized = () => logout();
     final prefs = await SharedPreferences.getInstance();
     _onboardingComplete = prefs.getBool(_onboardingKey) ?? false;
     final savedToken = prefs.getString(_tokenKey);

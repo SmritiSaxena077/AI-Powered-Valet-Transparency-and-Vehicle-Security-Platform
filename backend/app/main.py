@@ -21,6 +21,7 @@ from app.routes.prediction_routes import router as prediction_router
 from app.routes.admin_routes import router as admin_router
 from app.routes.notification_routes import router as notification_router
 from app.routes.public_ticket_routes import router as public_ticket_router
+from app.services.supabase_auth_service import SupabaseAuthService
 
 # Initialize FastAPI application
 app = FastAPI(
@@ -85,6 +86,7 @@ def health_check():
     return {
         "status": "healthy",
         "database_dialect": ACTIVE_DIALECT.upper(),
+        "supabase_auth": "configured" if SupabaseAuthService.is_configured() else "postgres_jwt",
         "ai_modules": {
             "damage_detection": "active (YOLOv8 & OpenCV)",
             "geospatial_joyride": "active (Haversine & Ray-casting)",

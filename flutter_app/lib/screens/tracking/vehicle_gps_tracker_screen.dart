@@ -76,6 +76,12 @@ class _VehicleGpsTrackerScreenState extends State<VehicleGpsTrackerScreen> {
   }
 
   Future<void> _fetchActiveTickets() async {
+    if (!ApiService.hasToken) {
+      if (mounted) {
+        setState(() => _statusMessage = 'Sign in as Valet Staff first, or enter a Ticket ID after signing in.');
+      }
+      return;
+    }
     setState(() => _loadingTickets = true);
     try {
       final list = await ApiService.getTickets();
@@ -103,6 +109,10 @@ class _VehicleGpsTrackerScreenState extends State<VehicleGpsTrackerScreen> {
   }
 
   Future<void> _startTracking() async {
+    if (!ApiService.hasToken) {
+      _snack('Please sign in as Valet Staff or Management first to transmit GPS.', isError: true);
+      return;
+    }
     final ticketId = int.tryParse(_ticketIdCtrl.text.trim());
     if (ticketId == null) {
       _snack('Please enter or select a valid Ticket ID', isError: true);
