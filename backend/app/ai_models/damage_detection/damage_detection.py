@@ -3,9 +3,13 @@ from pathlib import Path
 from typing import Dict, Any, List, Tuple, Optional
 
 import cv2
+import joblib
 import numpy as np
+import requests
 
 from app.ai_models.damage_detection.part_localization import VehiclePartLocalizer
+from app.ai_models.damage_detection.patch_features import extract_patch_features
+from app.core.config import settings
 
 STANDARD_DAMAGE_CATEGORIES = (
     "scratch",
@@ -19,38 +23,76 @@ STANDARD_DAMAGE_CATEGORIES = (
     "wheel_damage",
 )
 
+ROBOFLOW_PART_HINTS = {
+    "front_bumper_dent": "Front bumper",
+    "rear_bumper_dent": "Rear bumper",
+    "bonnet_dent": "Bonnet",
+    "roof_dent": "Roof",
+    "front_windscreen_damage": "Windshield",
+    "rear_windscreen_damage": "Rear windshield",
+}
+
+ROBOFLOW_IGNORED_LABELS = {"", "clean", "no_damage", "no_dmg", "intact", "normal", "none", "undamaged", "car"}
+
 DAMAGE_CLASS_ALIASES = {
     "scratch": "scratch",
     "scratches": "scratch",
+    "minor_scratches": "scratch",
     "surface_scratch": "scratch",
     "scrape": "scratch",
+    "scr": "scratch",
     "dent": "dent",
     "dents": "dent",
     "ding": "dent",
+    "bodypanel_dent": "dent",
+    "bonnet_dent": "dent",
+    "boot_dent": "dent",
+    "doorouter_dent": "dent",
+    "fender_dent": "dent",
+    "quaterpanel_dent": "dent",
+    "pillar_dent": "dent",
+    "roof_dent": "dent",
+    "runningboard_dent": "dent",
+    "runningboard_damage": "dent",
+    "minor_deformation": "dent",
+    "moderate_deformation": "dent",
+    "severe_deformation": "dent",
     "crack": "crack",
     "cracks": "crack",
     "shatter": "crack",
     "glass_crack": "crack",
+    "glass_shatter": "crack",
+    "car_part_crack": "crack",
     "windshield_crack": "crack",
+    "front_windscreen_damage": "crack",
+    "rear_windscreen_damage": "crack",
     "paint_damage": "paint_damage",
     "paint_peel": "paint_damage",
     "paint_chip": "paint_damage",
+    "paint_chips": "paint_damage",
     "scuff": "paint_damage",
     "broken_headlight": "broken_headlight",
     "headlight_damage": "broken_headlight",
     "lamp_broken": "broken_headlight",
+    "lamp_crack": "broken_headlight",
+    "signlight_damage": "broken_headlight",
     "broken_taillight": "broken_taillight",
     "taillight_damage": "broken_taillight",
     "bumper_damage": "bumper_damage",
     "bumper_dent": "bumper_damage",
     "bumper_crack": "bumper_damage",
+    "front_bumper_dent": "bumper_damage",
+    "rear_bumper_dent": "bumper_damage",
     "damaged_mirror": "damaged_mirror",
     "mirror_damage": "damaged_mirror",
     "broken_mirror": "damaged_mirror",
+    "sidemirror_damage": "damaged_mirror",
+    "side_mirror_crack": "damaged_mirror",
     "wheel_damage": "wheel_damage",
     "rim_damage": "wheel_damage",
     "tyre_damage": "wheel_damage",
     "tire_flat": "wheel_damage",
+    "flat_tire": "wheel_damage",
 }
 
 
@@ -58,31 +100,105 @@ class VehicleDamageDetector:
     """
     AI Vehicle Damage Detector (Phase 2):
     1. YOLOv8 detection / segmentation inference when trained weights (`damage_best.pt`) are present.
-    2. Preprocessed OpenCV multi-cue feature pipeline (`OPENCV_CV_PIPELINE`) using CLAHE illumination
-       normalization, bilateral denoising, morphological top/black-hat contrast, edge-density, and
-       geometric shape descriptors across all 9 standardized damage categories.
+    2. Roboflow Hosted Vision API (`ROBOFLOW_API_KEY` + configured/workspace `ROBOFLOW_MODEL_ID`) for real
+       cloud inference on single photos and Entry-vs-Exit comparisons.
+    3. Trained Clean-vs-Damaged ML verifier (`damage_verifier.joblib`) + preprocessed OpenCV anomaly pipeline
+       (`TRAINED_CV_PIPELINE` / `OPENCV_CV_PIPELINE`), filtering out clean vehicle body/light/wheel false positives.
     Never emits hardcoded or randomized detections on clean images.
     """
 
-    def __init__(self, model_weights_path: str = "ai_models/damage_detection/weights/damage_best.pt"):
+    def __init__(
+        self,
+        model_weights_path: str = "ai_models/damage_detection/weights/damage_best.pt",
+        use_remote_api: bool = True,
+    ):
         self.model_weights_path = model_weights_path
+        self.use_remote_api = use_remote_api
         self.yolo_model = None
         self.is_custom_yolo_loaded = False
+        self.damage_verifier: Optional[Dict[str, Any]] = None
+        self.is_verifier_loaded = False
+        self._resolved_rf_model: Optional[str] = None
+        self._rf_lookup_done = False
         self.part_localizer = VehiclePartLocalizer()
         self._load_model()
 
+    @staticmethod
+    def _resolve_backend_asset(rel_or_abs: str) -> Path:
+        p = Path(rel_or_abs)
+        if p.exists():
+            return p
+        backend_root = Path(__file__).resolve().parents[3]
+        candidate = backend_root / rel_or_abs
+        return candidate if candidate.exists() else p
+
     def _load_model(self) -> None:
-        """Attempts to load fine-tuned YOLOv8 vehicle damage detection/segmentation weights."""
-        if os.path.exists(self.model_weights_path):
+        """Loads trained YOLOv8 weights (if present), trained ML verifier, and checks Roboflow config."""
+        w_path = self._resolve_backend_asset(self.model_weights_path)
+        if w_path.exists():
             try:
                 from ultralytics import YOLO
-                self.yolo_model = YOLO(self.model_weights_path)
+                self.yolo_model = YOLO(str(w_path))
                 self.is_custom_yolo_loaded = True
-                print(f"[AI DAMAGE] Loaded trained YOLOv8 damage model from {self.model_weights_path}")
+                print(f"[AI DAMAGE] Loaded trained YOLOv8 damage model from {w_path}")
             except Exception as exc:
-                print(f"[AI DAMAGE NOTICE] Unable to load YOLO weights ({exc}). Using OpenCV CV pipeline.")
-        else:
+                print(f"[AI DAMAGE NOTICE] Unable to load YOLO weights ({exc}). Checking verifier/Roboflow.")
+
+        v_path = self._resolve_backend_asset(settings.DAMAGE_VERIFIER_MODEL_PATH)
+        if v_path.exists():
+            try:
+                self.damage_verifier = joblib.load(v_path)
+                self.is_verifier_loaded = True
+                print(f"[AI DAMAGE] Loaded trained Clean-vs-Damaged ML verifier from {v_path}")
+            except Exception as exc:
+                print(f"[AI DAMAGE NOTICE] Unable to load damage verifier ({exc}).")
+
+        if not self.is_custom_yolo_loaded and not self.is_verifier_loaded:
             print("[AI DAMAGE NOTICE] Custom damage_best.pt weights not found. Using preprocessed OpenCV CV pipeline.")
+
+    def _resolve_roboflow_model_id(self) -> Optional[str]:
+        """Resolves explicit ROBOFLOW_MODEL_ID or discovers the user's deployed workspace model."""
+        if not self.use_remote_api:
+            return None
+        api_key = (settings.ROBOFLOW_API_KEY or "").strip()
+        if not api_key:
+            return None
+        explicit = (settings.ROBOFLOW_MODEL_ID or "").strip().strip("/")
+        if explicit:
+            return explicit
+        if self._rf_lookup_done:
+            return self._resolved_rf_model
+
+        self._rf_lookup_done = True
+        try:
+            root_res = requests.get("https://api.roboflow.com/", params={"api_key": api_key}, timeout=6)
+            if root_res.status_code != 200:
+                return None
+            workspace = str(root_res.json().get("workspace") or "").strip()
+            if not workspace:
+                return None
+            ws_res = requests.get(f"https://api.roboflow.com/{workspace}", params={"api_key": api_key}, timeout=8)
+            if ws_res.status_code != 200:
+                return None
+            projects = ws_res.json().get("workspace", {}).get("projects", [])
+            for proj in projects:
+                proj_id = str(proj.get("id") or "").strip()
+                if not proj_id:
+                    continue
+                proj_res = requests.get(f"https://api.roboflow.com/{proj_id}", params={"api_key": api_key}, timeout=8)
+                if proj_res.status_code != 200:
+                    continue
+                for ver in proj_res.json().get("versions", []):
+                    model_info = ver.get("model") or {}
+                    ver_id = str(ver.get("id") or "").strip()
+                    if model_info.get("endpoint") or ver_id:
+                        parts = ver_id.split("/")
+                        self._resolved_rf_model = "/".join(parts[-2:]) if len(parts) >= 2 else ver_id
+                        print(f"[AI DAMAGE] Auto-discovered Roboflow workspace model: {self._resolved_rf_model}")
+                        return self._resolved_rf_model
+        except Exception as exc:
+            print(f"[AI DAMAGE] Roboflow workspace lookup skipped: {exc}")
+        return None
 
     @staticmethod
     def normalize_damage_category(raw_label: str) -> str:
@@ -110,6 +226,82 @@ class VehicleDamageDetector:
             "w_norm": round(bw / safe_w, 4),
             "h_norm": round(bh / safe_h, 4),
         }
+
+    def _predict_roboflow(self, image_path: str, img_w: int, img_h: int) -> Optional[List[Dict[str, Any]]]:
+        """Runs hosted Roboflow Serverless / Inference API if key and model ID are available."""
+        model_id = self._resolve_roboflow_model_id()
+        api_key = (settings.ROBOFLOW_API_KEY or "").strip()
+        if not model_id or not api_key:
+            return None
+
+        endpoint = f"{settings.ROBOFLOW_API_URL.rstrip('/')}/{model_id}"
+        try:
+            with open(image_path, "rb") as fh:
+                resp = requests.post(
+                    endpoint,
+                    params={"api_key": api_key, "confidence": settings.ROBOFLOW_CONFIDENCE},
+                    files={"file": (Path(image_path).name, fh, "image/jpeg")},
+                    timeout=20,
+                )
+            if resp.status_code != 200:
+                print(f"[AI DAMAGE] Roboflow API status {resp.status_code}; using local trained pipeline.")
+                return None
+
+            payload = resp.json()
+            damages: List[Dict[str, Any]] = []
+            for pred in payload.get("predictions", []):
+                raw_cls = str(pred.get("class") or "").strip()
+                clean_cls = raw_cls.lower().replace(" ", "_").replace("-", "_")
+                if clean_cls in ROBOFLOW_IGNORED_LABELS or clean_cls.isdigit():
+                    continue
+
+                conf = float(pred.get("confidence", 0.0))
+                if conf < (settings.ROBOFLOW_CONFIDENCE / 100.0):
+                    continue
+
+                xc = float(pred.get("x", 0.0))
+                yc = float(pred.get("y", 0.0))
+                bw = max(4, int(pred.get("width", 0.0)))
+                bh = max(4, int(pred.get("height", 0.0)))
+                x1 = max(0, int(xc - bw / 2.0))
+                y1 = max(0, int(yc - bh / 2.0))
+                bw = max(4, min(img_w - x1, bw))
+                bh = max(4, min(img_h - y1, bh))
+
+                dtype = self.normalize_damage_category(raw_cls)
+                area_ratio = (bw * bh) / float(max(1, img_w * img_h))
+                severity = "minor" if area_ratio < 0.03 else ("moderate" if area_ratio < 0.12 else "severe")
+
+                item: Dict[str, Any] = {
+                    "damage_type": dtype,
+                    "severity": severity,
+                    "confidence_score": round(conf, 3),
+                    "bounding_box": {"x": x1, "y": y1, "w": bw, "h": bh},
+                    "damage_coordinates": self._normalized_coords(x1, y1, bw, bh, img_w, img_h),
+                    "is_new_damage": False,
+                }
+                hint_part = ROBOFLOW_PART_HINTS.get(clean_cls)
+                if hint_part:
+                    item["vehicle_part"] = hint_part
+                    item["part_confidence"] = round(conf, 3)
+                    item["part_localization_method"] = "ROBOFLOW_CLASS_PART"
+                damages.append(item)
+
+            return sorted(damages, key=lambda d: d["confidence_score"], reverse=True)[:10]
+        except Exception as exc:
+            print(f"[AI DAMAGE] Roboflow API request warning ({exc}); using local trained pipeline.")
+            return None
+
+    def _verify_candidate_damage(self, raw_image: np.ndarray, bbox: Dict[str, int]) -> Optional[float]:
+        """Scores a candidate region with the trained Clean-vs-Damaged ensemble classifier."""
+        if not self.is_verifier_loaded or not self.damage_verifier:
+            return None
+        feats = extract_patch_features(raw_image, bbox).reshape(1, -1)
+        w_hgb = float(self.damage_verifier.get("ensemble_weights", {}).get("hgb", 0.65))
+        w_rf = float(self.damage_verifier.get("ensemble_weights", {}).get("rf", 0.35))
+        p_hgb = float(self.damage_verifier["hgb_model"].predict_proba(feats)[0, 1])
+        p_rf = float(self.damage_verifier["rf_model"].predict_proba(feats)[0, 1])
+        return w_hgb * p_hgb + w_rf * p_rf
 
     def detect_damages(self, image_path: str, angle: str = "front") -> Tuple[List[Dict[str, Any]], str, str]:
         """
@@ -165,8 +357,16 @@ class VehicleDamageDetector:
                 damages = []
 
         if detection_mode == "OPENCV_CV_PIPELINE":
+            rf_damages = self._predict_roboflow(image_path, w, h)
+            if rf_damages is not None:
+                damages = rf_damages
+                detection_mode = "ROBOFLOW_API"
+
+        if detection_mode == "OPENCV_CV_PIPELINE":
             preprocessed = self.preprocess_image(image)
-            damages = self._cv_feature_detection(preprocessed, angle=angle)
+            damages = self._cv_feature_detection(preprocessed, angle=angle, raw_image=image)
+            if self.is_verifier_loaded:
+                detection_mode = "TRAINED_CV_PIPELINE"
 
         # Phase 3: Localize every damage finding to an exact standardized vehicle body part
         if damages:
@@ -224,7 +424,12 @@ class VehicleDamageDetector:
             return "dent"
         return "paint_damage"
 
-    def _cv_feature_detection(self, image: np.ndarray, angle: str = "front") -> List[Dict[str, Any]]:
+    def _cv_feature_detection(
+        self,
+        image: np.ndarray,
+        angle: str = "front",
+        raw_image: Optional[np.ndarray] = None,
+    ) -> List[Dict[str, Any]]:
         """
         Pure Computer Vision anomaly detector (CLAHE-normalized black-hat + top-hat + Canny edges).
         Returns empty list when the surface has no anomalous discontinuities.
@@ -291,6 +496,14 @@ class VehicleDamageDetector:
                 sat_mean=sat_mean,
             )
             conf = min(0.89, max(0.45, 0.42 + (contrast_peak / 220.0) + min(0.25, edge_density)))
+            bbox_dict = {"x": int(x), "y": int(y), "w": int(bw), "h": int(bh)}
+            verifier_prob = self._verify_candidate_damage(raw_image if raw_image is not None else image, bbox_dict)
+            if verifier_prob is not None:
+                threshold = float((self.damage_verifier or {}).get("threshold", 0.60))
+                if verifier_prob < threshold:
+                    continue
+                conf = min(0.95, round(0.55 * verifier_prob + 0.45 * conf, 3))
+
             area_ratio = area / float(max(1, w * h))
             severity = "minor" if area_ratio < 0.025 else ("moderate" if area_ratio < 0.10 else "severe")
 
@@ -298,7 +511,7 @@ class VehicleDamageDetector:
                 "damage_type": dtype,
                 "severity": severity,
                 "confidence_score": round(conf, 3),
-                "bounding_box": {"x": int(x), "y": int(y), "w": int(bw), "h": int(bh)},
+                "bounding_box": bbox_dict,
                 "damage_coordinates": self._normalized_coords(x, y, bw, bh, w, h),
                 "is_new_damage": False,
             })

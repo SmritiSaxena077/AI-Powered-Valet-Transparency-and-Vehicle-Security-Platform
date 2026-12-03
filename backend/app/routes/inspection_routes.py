@@ -198,16 +198,16 @@ async def upload_inspection_image(
         detected_damages, annotated_path, detection_mode = detector.detect_damages(str(saved_path), angle=clean_angle)
         static_annotated_path = f"/static/inspections/{Path(annotated_path).name}"
 
-        is_yolo = detection_mode.startswith("YOLO")
+        is_verified_ai = detection_mode.startswith("YOLO") or detection_mode == "ROBOFLOW_API"
         for dmg in detected_damages:
             cls_lbl = (
-                ("EXISTING DAMAGE" if is_yolo else "UNCERTAIN / NEEDS MANUAL REVIEW")
+                ("EXISTING DAMAGE" if is_verified_ai else "UNCERTAIN / NEEDS MANUAL REVIEW")
                 if norm_type == "ENTRY"
                 else "PENDING_COMPARISON"
             )
             summary_lbl = (
                 f"Detected {dmg['severity']} {dmg['damage_type']} on {dmg.get('vehicle_part') or clean_angle} during {norm_type} inspection."
-                if is_yolo
+                if is_verified_ai
                 else f"CV anomaly candidate ({dmg['damage_type']}) on {dmg.get('vehicle_part') or clean_angle} during {norm_type} scan — review or compare at EXIT."
             )
             dr = DamageReport(

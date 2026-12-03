@@ -1,0 +1,11 @@
+{
+  "model_type": "HistGradientBoosting+RandomForest Damage Verifier",
+  "train_samples": 3638,
+  "validation_samples": 1151,
+  "decision_threshold": 0.6,
+  "validation_accuracy": 0.9314,
+  "validation_precision": 0.9173,
+  "validation_recall": 0.8776,
+  "clean_car_false_positive_rate": 0.0674,
+  "artifact_size_kb": 1062.2
+}

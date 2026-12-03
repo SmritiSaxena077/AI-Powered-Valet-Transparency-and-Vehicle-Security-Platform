@@ -230,6 +230,9 @@ class VehiclePartLocalizer:
                         best_score = iou
                         best_part = pb
 
+            if dmg.get("vehicle_part") in STANDARD_VEHICLE_PARTS and dmg.get("part_confidence") is not None:
+                continue
+
             if best_part is not None and best_score >= 0.15:
                 dmg["vehicle_part"] = best_part["vehicle_part"]
                 dmg["part_confidence"] = round(float(best_part["confidence"]), 3)

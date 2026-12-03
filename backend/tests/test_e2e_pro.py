@@ -212,12 +212,23 @@ def run_all_tests():
     # TC 5: Staff captures all 6 required ENTRY photos (Phase 1)
     # Also verify Phase 2: clean uniform image returns 0 fake damages, while synthetic scratch triggers real detection
     from PIL import ImageDraw
-    det_check = VehicleDamageDetector()
+    det_check = VehicleDamageDetector(use_remote_api=False)
     clean_p = os.path.join(_tmp_dir, "clean_panel.jpg")
     Image.new("RGB", (320, 240), color=(90, 120, 160)).save(clean_p)
     clean_res, _, det_mode = det_check.detect_damages(clean_p, angle="left")
     assert clean_res == [], f"Expected 0 damages on uniform image, got {clean_res}"
-    assert det_mode == "OPENCV_CV_PIPELINE"
+    assert det_mode in ("OPENCV_CV_PIPELINE", "TRAINED_CV_PIPELINE")
+
+    # Verify clean studio car silhouette (white backdrop + black tyres) returns 0 fake damages
+    studio_p = os.path.join(_tmp_dir, "clean_studio_car.jpg")
+    studio_im = Image.new("RGB", (320, 240), color=(248, 248, 248))
+    studio_draw = ImageDraw.Draw(studio_im)
+    studio_draw.rectangle([(48, 85), (272, 168)], fill=(226, 229, 234), outline=(55, 60, 68), width=2)
+    studio_draw.ellipse([(68, 146), (116, 194)], fill=(24, 26, 28))
+    studio_draw.ellipse([(202, 146), (250, 194)], fill=(24, 26, 28))
+    studio_im.save(studio_p)
+    studio_res, _, _ = det_check.detect_damages(studio_p, angle="left")
+    assert studio_res == [], f"Expected 0 damages on clean car diagram, got {studio_res}"
 
     scratch_img = Image.new("RGB", (320, 240), color=(90, 120, 160))
     ImageDraw.Draw(scratch_img).line([(60, 120), (240, 128)], fill=(235, 240, 245), width=4)
@@ -229,6 +240,25 @@ def run_all_tests():
     assert sc_res[0]["vehicle_part"] in STANDARD_VEHICLE_PARTS
     assert sc_res[0]["part_confidence"] is not None
     assert "damage_coordinates" in sc_res[0] and 0.0 <= sc_res[0]["confidence_score"] <= 1.0
+
+    # Verify Roboflow Vision API integration maps part+damage predictions and filters 'no_damage'
+    from unittest.mock import patch, MagicMock
+    from app.core.config import settings as _cfg
+    rf_det = VehicleDamageDetector(use_remote_api=True)
+    _mock_resp = MagicMock()
+    _mock_resp.status_code = 200
+    _mock_resp.json.return_value = {
+        "predictions": [
+            {"class": "bonnet-dent", "confidence": 0.88, "x": 160, "y": 120, "width": 60, "height": 40},
+            {"class": "no_damage", "confidence": 0.95, "x": 80, "y": 80, "width": 40, "height": 40},
+        ]
+    }
+    with patch.object(_cfg, "ROBOFLOW_API_KEY", "test_rf_key"), \
+         patch.object(_cfg, "ROBOFLOW_MODEL_ID", "demo-ws/car-damage/1"), \
+         patch("app.ai_models.damage_detection.damage_detection.requests.post", return_value=_mock_resp):
+        rf_res, _, rf_mode = rf_det.detect_damages(scratch_p, angle="front")
+        assert rf_mode == "ROBOFLOW_API"
+        assert len(rf_res) == 1 and rf_res[0]["damage_type"] == "dent" and rf_res[0]["vehicle_part"] == "Bonnet"
 
     entry_img_ids = []
     for ang in ("front", "rear", "left", "right", "bonnet_windshield", "wheels_tyres"):

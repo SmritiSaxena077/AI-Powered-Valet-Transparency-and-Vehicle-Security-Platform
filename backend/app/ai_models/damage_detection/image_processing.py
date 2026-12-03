@@ -326,6 +326,7 @@ class VehicleImageComparator:
             "inlier_count": inlier_count,
             "quality_notes": quality_notes,
             "detection_mode": mode_out if mode_out == mode_in else f"{mode_in}+{mode_out}",
+            "roboflow_api_active": "ROBOFLOW_API" in (mode_in, mode_out),
             "pre_existing_damages": existing_findings,
             "checkout_damages": checkout_damages,
             "new_damages_detected": new_findings,

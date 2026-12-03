@@ -108,6 +108,16 @@ class Settings(BaseSettings):
     # Supabase Storage
     SUPABASE_STORAGE_BUCKET: str = os.getenv("SUPABASE_STORAGE_BUCKET", "vehicle-photos")
 
+    # AI Vehicle Damage Detection (Roboflow Vision API & Local Trained Verifier)
+    ROBOFLOW_API_KEY: str = os.getenv("ROBOFLOW_API_KEY", "")
+    ROBOFLOW_MODEL_ID: str = os.getenv("ROBOFLOW_MODEL_ID", "")
+    ROBOFLOW_API_URL: str = os.getenv("ROBOFLOW_API_URL", "https://serverless.roboflow.com")
+    ROBOFLOW_CONFIDENCE: int = int(os.getenv("ROBOFLOW_CONFIDENCE", 45))
+    DAMAGE_VERIFIER_MODEL_PATH: str = os.getenv(
+        "DAMAGE_VERIFIER_MODEL_PATH",
+        "ai_models/damage_detection/damage_verifier.joblib",
+    )
+
     # Public Digital Ticket & Messaging (SMS / WhatsApp)
     PUBLIC_BASE_URL: str = os.getenv("PUBLIC_BASE_URL", "https://ai-powered-valet-transparency-and.onrender.com")
     SMS_PROVIDER: str = os.getenv("SMS_PROVIDER", "auto")  # auto, twilio, dev_fallback
