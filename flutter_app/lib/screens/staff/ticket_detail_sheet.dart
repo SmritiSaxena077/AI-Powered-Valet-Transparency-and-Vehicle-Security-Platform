@@ -1045,9 +1045,10 @@ Future<void> showTicketDetailSheet(
                   Builder(builder: (_) {
                     final rep = comparisonReport!;
                     final st = (rep['overall_status'] ?? 'NO NEW DAMAGE DETECTED').toString();
-                    final isNew = st.contains('POSSIBLE NEW');
-                    final isExisting = st.contains('EXISTING');
-                    final isUncertain = st.contains('UNCERTAIN');
+                    final stUpper = st.toUpperCase();
+                    final isNew = stUpper.contains('NEW DAMAGE') && !stUpper.contains('NO NEW DAMAGE');
+                    final isExisting = stUpper.contains('EXISTING');
+                    final isUncertain = stUpper.contains('UNCERTAIN') || stUpper.contains('INCONCLUSIVE');
                     final badgeColor = isNew
                         ? AppTheme.alertCoral
                         : (isExisting ? AppTheme.amberWarning : (isUncertain ? AppTheme.textMuted : AppTheme.emeraldGreen));

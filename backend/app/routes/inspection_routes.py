@@ -193,22 +193,37 @@ async def upload_inspection_image(
     db.commit()
     db.refresh(img_record)
 
-    # Run initial visual scan safely (never falsely mark uncompared EXIT findings as confirmed new damage here)
+    # Run initial visual scan + image suitability / vehicle / screen validation
     try:
-        detected_damages, annotated_path, detection_mode = detector.detect_damages(str(saved_path), angle=clean_angle)
+        scan = detector.detect_with_validation(str(saved_path), angle=clean_angle)
+        detected_damages = scan["damages"]
+        annotated_path = scan["annotated_path"]
+        detection_mode = scan["detection_mode"]
+        validation = scan["validation"]
+
+        if not validation.get("is_suitable", True):
+            quality_status = str(validation.get("quality_status") or quality_status)
+            retake_warnings = validation.get("warnings") or []
+            if retake_warnings:
+                quality_warning = "Retake requested: " + " ".join(retake_warnings)
+            img_record.quality_status = quality_status
+            img_record.capture_warnings = quality_warning
+            db.commit()
+
         static_annotated_path = f"/static/inspections/{Path(annotated_path).name}"
 
         is_verified_ai = detection_mode.startswith("YOLO") or detection_mode == "ROBOFLOW_API"
         for dmg in detected_damages:
             cls_lbl = (
-                ("EXISTING DAMAGE" if is_verified_ai else "UNCERTAIN / NEEDS MANUAL REVIEW")
+                ("PRE-EXISTING DAMAGE" if is_verified_ai else "INCONCLUSIVE \u2013 MANUAL REVIEW REQUIRED")
                 if norm_type == "ENTRY"
                 else "PENDING_COMPARISON"
             )
+            part_disp = dmg.get("part_display") or dmg.get("vehicle_part") or clean_angle
             summary_lbl = (
-                f"Detected {dmg['severity']} {dmg['damage_type']} on {dmg.get('vehicle_part') or clean_angle} during {norm_type} inspection."
+                f"Detected {dmg['severity']} {dmg['damage_type']} on {part_disp} during {norm_type} inspection."
                 if is_verified_ai
-                else f"CV anomaly candidate ({dmg['damage_type']}) on {dmg.get('vehicle_part') or clean_angle} during {norm_type} scan — review or compare at EXIT."
+                else f"CV candidate ({dmg['damage_type']}) on {part_disp} during {norm_type} scan \u2014 verify at EXIT."
             )
             dr = DamageReport(
                 ticket_id=ticket.id,
@@ -249,6 +264,9 @@ async def upload_inspection_image(
             "employee_id": employee_code,
             "phase": norm_phase,
             "angle": clean_angle,
+            "detected_angle": validation.get("estimated_angle"),
+            "vehicle_detected": validation.get("vehicle_detected", True),
+            "retake_required": validation.get("retake_required", False),
             "file_path": stored_url,
             "storage_backend": storage_backend,
             "quality_score": quality_score,
@@ -532,6 +550,7 @@ def compare_checkin_checkout_damages(
         return out
 
     for nd in comparison_result["new_damages_detected"]:
+        part_disp = nd.get("part_display") or nd.get("vehicle_part") or angle
         db.add(DamageReport(
             ticket_id=ticket_id,
             image_id=checkout_img.id,
@@ -545,10 +564,10 @@ def compare_checkin_checkout_damages(
             bounding_box=json.dumps(nd.get("aligned_bounding_box") or nd["bounding_box"]),
             damage_coordinates=json.dumps(nd.get("damage_coordinates")) if nd.get("damage_coordinates") else None,
             is_new_damage=True,
-            classification_status="POSSIBLE NEW DAMAGE",
+            classification_status="NEW DAMAGE DETECTED",
             detection_method="ALIGNED_AI_COMPARATOR",
             annotated_image_path=comparison_result["comparison_image_url"],
-            comparison_summary=f"POSSIBLE NEW {nd['severity']} {nd['damage_type']} on {nd.get('vehicle_part') or angle} (absent at ENTRY).",
+            comparison_summary=f"New {nd['severity']} {nd['damage_type']} on {part_disp} (absent at ENTRY).",
             created_at=datetime.now(timezone.utc)
         ))
 
@@ -566,24 +585,24 @@ def compare_checkin_checkout_damages(
             bounding_box=json.dumps(unc.get("aligned_bounding_box") or unc["bounding_box"]),
             damage_coordinates=json.dumps(unc.get("damage_coordinates")) if unc.get("damage_coordinates") else None,
             is_new_damage=False,
-            classification_status="UNCERTAIN / NEEDS MANUAL REVIEW",
+            classification_status="INCONCLUSIVE \u2013 MANUAL REVIEW REQUIRED",
             detection_method="ALIGNED_AI_COMPARATOR",
             annotated_image_path=comparison_result["comparison_image_url"],
-            comparison_summary=unc.get("comparison_reason") or "Uncertain EXIT comparison; manual verification requested.",
+            comparison_summary=unc.get("comparison_reason") or "Inconclusive EXIT comparison; manual verification requested.",
             created_at=datetime.now(timezone.utc)
         ))
 
     if comparison_result["total_new_damages"] > 0:
-        parts_list = ", ".join(sorted({str(d.get("vehicle_part") or angle) for d in comparison_result["new_damages_detected"]}))
+        parts_list = ", ".join(sorted({str(d.get("part_display") or d.get("vehicle_part") or angle) for d in comparison_result["new_damages_detected"]}))
         NotificationService.dispatch_security_alert(
             db,
             ticket_id=ticket_id,
             vehicle_id=ticket.vehicle_id,
             alert_type="damage_detected",
             severity="high",
-            title=f"POSSIBLE NEW DAMAGE: Vehicle {ticket.vehicle.license_plate}",
+            title=f"NEW DAMAGE DETECTED: Vehicle {ticket.vehicle.license_plate}",
             description=(
-                f"AI EXIT comparison flagged {comparison_result['total_new_damages']} possible new finding(s) on {parts_list} "
+                f"AI EXIT comparison detected {comparison_result['total_new_damages']} new damage finding(s) on {parts_list} "
                 f"that were not present in the aligned ENTRY photo."
             )
         )
@@ -718,9 +737,14 @@ def generate_full_comparison_report(
         notes_list = list(res.get("quality_notes") or [])
         if cross_angle_fallback:
             notes_list.append(
-                f"Cross-angle comparison used (BEFORE={entry_ang} vs AFTER={exit_ang}); capture matching angles for exact pixel alignment."
+                f"Angle mismatch: BEFORE angle '{entry_ang}' does not match AFTER angle '{exit_ang}'. Capture matching angles for reliable comparison."
             )
             res["quality_notes"] = notes_list
+            # Never silently mark a cross-angle comparison as NO NEW DAMAGE DETECTED
+            if "NEW DAMAGE" not in res["overall_classification"] or res["overall_classification"] == "NO NEW DAMAGE DETECTED":
+                res["overall_classification"] = "INCONCLUSIVE \u2013 MANUAL REVIEW REQUIRED"
+                res["new_damages_detected"] = []
+
         evidence_pairs.append({
             "angle": f"{entry_ang} -> {exit_ang}" if cross_angle_fallback else ang,
             "entry_image_url": in_img.file_path,
@@ -735,25 +759,37 @@ def generate_full_comparison_report(
             all_existing.append({
                 "angle": ang,
                 "vehicle_part": ex.get("vehicle_part") or ang,
+                "location": ex.get("location") or "Centre",
+                "part_display": ex.get("part_display") or ex.get("vehicle_part") or ang,
                 "damage_type": ex["damage_type"],
                 "severity": ex["severity"],
                 "confidence_score": ex["confidence_score"],
-                "entry_image_url": in_img.file_path,
-                "exit_image_url": out_img.file_path,
-                "classification": "EXISTING DAMAGE",
-            })
-
-        for nd in res["new_damages_detected"]:
-            all_new.append({
-                "angle": ang,
-                "vehicle_part": nd.get("vehicle_part") or ang,
-                "damage_type": nd["damage_type"],
-                "severity": nd["severity"],
-                "confidence_score": nd["confidence_score"],
+                "bounding_box": ex.get("aligned_bounding_box") or ex.get("bounding_box"),
+                "mask_polygon": ex.get("mask_polygon"),
                 "entry_image_url": in_img.file_path,
                 "exit_image_url": out_img.file_path,
                 "comparison_image_url": res["comparison_image_url"],
-                "classification": "POSSIBLE NEW DAMAGE",
+                "comparison_result": "PRE-EXISTING DAMAGE",
+                "classification": "PRE-EXISTING DAMAGE",
+            })
+
+        for nd in res["new_damages_detected"]:
+            part_disp = nd.get("part_display") or nd.get("vehicle_part") or ang
+            all_new.append({
+                "angle": ang,
+                "vehicle_part": nd.get("vehicle_part") or ang,
+                "location": nd.get("location") or "Centre",
+                "part_display": part_disp,
+                "damage_type": nd["damage_type"],
+                "severity": nd["severity"],
+                "confidence_score": nd["confidence_score"],
+                "bounding_box": nd.get("aligned_bounding_box") or nd.get("bounding_box"),
+                "mask_polygon": nd.get("mask_polygon"),
+                "entry_image_url": in_img.file_path,
+                "exit_image_url": out_img.file_path,
+                "comparison_image_url": res["comparison_image_url"],
+                "comparison_result": "NEW DAMAGE DETECTED",
+                "classification": "NEW DAMAGE DETECTED",
             })
             db.add(DamageReport(
                 ticket_id=ticket_id,
@@ -768,10 +804,10 @@ def generate_full_comparison_report(
                 bounding_box=json.dumps(nd.get("aligned_bounding_box") or nd["bounding_box"]),
                 damage_coordinates=json.dumps(nd.get("damage_coordinates")) if nd.get("damage_coordinates") else None,
                 is_new_damage=True,
-                classification_status="POSSIBLE NEW DAMAGE",
+                classification_status="NEW DAMAGE DETECTED",
                 detection_method="ALIGNED_AI_COMPARATOR",
                 annotated_image_path=res["comparison_image_url"],
-                comparison_summary=f"POSSIBLE NEW {nd['severity']} {nd['damage_type']} on {nd.get('vehicle_part') or ang}.",
+                comparison_summary=f"New {nd['severity']} {nd['damage_type']} on {part_disp}.",
                 created_at=datetime.now(timezone.utc),
             ))
 
@@ -779,23 +815,32 @@ def generate_full_comparison_report(
             all_uncertain.append({
                 "angle": ang,
                 "vehicle_part": unc.get("vehicle_part") or ang,
+                "location": unc.get("location") or "Centre",
+                "part_display": unc.get("part_display") or unc.get("vehicle_part") or ang,
                 "damage_type": unc["damage_type"],
                 "confidence_score": unc["confidence_score"],
+                "bounding_box": unc.get("aligned_bounding_box") or unc.get("bounding_box"),
+                "entry_image_url": in_img.file_path,
+                "exit_image_url": out_img.file_path,
                 "reason": unc.get("comparison_reason") or "Uncertain region; manual inspection requested.",
-                "classification": "UNCERTAIN / NEEDS MANUAL REVIEW",
+                "comparison_result": "INCONCLUSIVE \u2013 MANUAL REVIEW REQUIRED",
+                "classification": "INCONCLUSIVE \u2013 MANUAL REVIEW REQUIRED",
             })
 
-        if res["quality_notes"] and not res.get("uncertain_findings"):
+        if (res["quality_notes"] or "INCONCLUSIVE" in res["overall_classification"]) and not res.get("uncertain_findings"):
             all_uncertain.append({
                 "angle": ang,
                 "vehicle_part": ang,
-                "damage_type": "quality_warning",
-                "confidence_score": 0.5,
-                "reason": " ".join(res["quality_notes"]),
-                "classification": "UNCERTAIN / NEEDS MANUAL REVIEW",
+                "location": "Full view",
+                "part_display": ang,
+                "damage_type": "inconclusive_check",
+                "confidence_score": 0.0,
+                "reason": " ".join(res["quality_notes"]) if res["quality_notes"] else "Inconclusive comparison; manual inspection required.",
+                "comparison_result": "INCONCLUSIVE \u2013 MANUAL REVIEW REQUIRED",
+                "classification": "INCONCLUSIVE \u2013 MANUAL REVIEW REQUIRED",
             })
 
-        if not res["new_damages_detected"] and not res.get("uncertain_findings"):
+        if not res["new_damages_detected"] and not res.get("uncertain_findings") and not res["quality_notes"] and not cross_angle_fallback:
             for p in angle_parts_map.get(ang, []):
                 inspected_clean_parts.add(p)
 
@@ -804,54 +849,71 @@ def generate_full_comparison_report(
     unchanged_parts = sorted(p for p in inspected_clean_parts if p not in new_damage_parts)
 
     if all_new:
-        overall_status = "POSSIBLE NEW DAMAGE"
-    elif all_uncertain:
-        overall_status = "UNCERTAIN / NEEDS MANUAL REVIEW"
+        overall_status = "NEW DAMAGE DETECTED"
+    elif all_uncertain or cross_angle_fallback:
+        overall_status = "INCONCLUSIVE \u2013 MANUAL REVIEW REQUIRED"
     elif all_existing:
-        overall_status = "EXISTING DAMAGE"
+        overall_status = "PRE-EXISTING DAMAGE"
     else:
         overall_status = "NO NEW DAMAGE DETECTED"
 
     plate = ticket.vehicle.license_plate if ticket.vehicle else ticket.ticket_uuid
     lines = [
         "VEHICLE DAMAGE COMPARISON",
+        "",
         f"Vehicle: {plate} ({ticket.vehicle.make} {ticket.vehicle.model})" if ticket.vehicle else f"Vehicle: {plate}",
         "",
         "ENTRY INSPECTION:",
     ]
     if all_existing:
         for ex in all_existing:
-            lines.append(f"- {ex['vehicle_part']}: Existing {ex['damage_type'].replace('_', ' ')} ({int(ex['confidence_score']*100)}%)")
+            lines.append(
+                f"- Damage: {ex['damage_type'].replace('_', ' ').title()} | "
+                f"Vehicle Part: {ex['vehicle_part']} | Location: {ex.get('location', 'Centre')} | "
+                f"Confidence: {round(ex['confidence_score']*100, 1)}%"
+            )
     else:
-        lines.append("- No pre-existing damage detected on inspected ENTRY angles.")
+        lines.append("No pre-existing damage detected.")
 
     lines.extend(["", "EXIT INSPECTION:"])
-    for ev in evidence_pairs:
-        lines.append(f"- Angle {ev['angle'].upper()}: {ev['classification']} (SSIM={ev['ssim_score']})")
-    for nd in all_new:
-        lines.append(f"- {nd['vehicle_part']}: Possible new {nd['damage_type'].replace('_', ' ')} ({int(nd['confidence_score']*100)}%)")
-
-    lines.extend(["", "COMPARISON RESULT:", "1. Existing damage:"])
-    if all_existing:
-        for ex in all_existing:
-            lines.append(f"   {ex['vehicle_part']} - {ex['damage_type'].replace('_', ' ').title()}")
-    else:
-        lines.append("   None recorded")
-
-    lines.append("2. Potentially new damage:")
     if all_new:
         for nd in all_new:
-            lines.append(f"   {nd['vehicle_part']} - {nd['damage_type'].replace('_', ' ').title()} ({int(nd['confidence_score']*100)}% AI conf.)")
-    else:
-        lines.append("   None detected")
-
-    lines.append("3. Unchanged areas:")
-    lines.append(f"   {', '.join(unchanged_parts) if unchanged_parts else 'Other inspected panels clean'}")
-
-    if all_uncertain:
-        lines.append("4. Uncertain / Needs manual review:")
+            lines.append(f"- Damage: {nd['damage_type'].replace('_', ' ').title()}")
+            lines.append(f"- Vehicle Part: {nd['vehicle_part']}")
+            lines.append(f"- Location: {nd.get('location', 'Centre')}")
+            lines.append(f"- Confidence: {round(nd['confidence_score']*100, 1)}%")
+    elif all_uncertain:
         for u in all_uncertain:
-            lines.append(f"   {u['vehicle_part']} - {u['reason']}")
+            lines.append(f"- Angle {str(u['angle']).upper()}: {u['reason']}")
+    else:
+        for ev in evidence_pairs:
+            lines.append(f"- Angle {ev['angle'].upper()}: {ev['classification']} (SSIM={ev['ssim_score']})")
+
+    lines.extend(["", "COMPARISON RESULT:"])
+    if all_new:
+        first_nd = all_new[0]
+        lines.append(
+            f"- New damage: Possible new {first_nd['damage_type'].replace('_', ' ')} "
+            f"on {first_nd.get('part_display') or first_nd['vehicle_part']}"
+        )
+        if len(all_new) > 1:
+            lines.append(f"- Additional findings: {len(all_new) - 1} more localized region(s)")
+        lines.append("- Evidence: BEFORE and AFTER photographs")
+        lines.append("- Status: NEW DAMAGE DETECTED \u2014 Requires employee verification")
+    elif all_uncertain:
+        lines.append("- New damage: Inconclusive (cannot safely confirm undamaged state)")
+        lines.append("- Evidence: BEFORE and AFTER photographs")
+        lines.append("- Status: INCONCLUSIVE \u2013 MANUAL REVIEW REQUIRED")
+    elif all_existing:
+        lines.append("- Existing damage: Pre-existing damage preserved unchanged")
+        lines.append("- New damage: None detected")
+        lines.append("- Evidence: BEFORE and AFTER photographs")
+        lines.append("- Status: PRE-EXISTING DAMAGE")
+    else:
+        lines.append("- New damage: None detected")
+        lines.append(f"- Verified clean areas: {', '.join(unchanged_parts) if unchanged_parts else 'All inspected panels'}")
+        lines.append("- Evidence: BEFORE and AFTER photographs")
+        lines.append("- Status: NO NEW DAMAGE DETECTED")
 
     report_text = "\n".join(lines)
 

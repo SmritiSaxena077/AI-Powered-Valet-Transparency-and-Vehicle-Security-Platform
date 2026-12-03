@@ -7,6 +7,7 @@ import joblib
 import numpy as np
 import requests
 
+from app.ai_models.damage_detection.image_validator import VehicleImageValidator
 from app.ai_models.damage_detection.part_localization import VehiclePartLocalizer
 from app.ai_models.damage_detection.patch_features import extract_patch_features
 from app.core.config import settings
@@ -21,6 +22,7 @@ STANDARD_DAMAGE_CATEGORIES = (
     "bumper_damage",
     "damaged_mirror",
     "wheel_damage",
+    "windshield_damage",
 )
 
 ROBOFLOW_PART_HINTS = {
@@ -60,12 +62,13 @@ DAMAGE_CLASS_ALIASES = {
     "crack": "crack",
     "cracks": "crack",
     "shatter": "crack",
-    "glass_crack": "crack",
-    "glass_shatter": "crack",
     "car_part_crack": "crack",
-    "windshield_crack": "crack",
-    "front_windscreen_damage": "crack",
-    "rear_windscreen_damage": "crack",
+    "glass_crack": "windshield_damage",
+    "glass_shatter": "windshield_damage",
+    "windshield_damage": "windshield_damage",
+    "windshield_crack": "windshield_damage",
+    "front_windscreen_damage": "windshield_damage",
+    "rear_windscreen_damage": "windshield_damage",
     "paint_damage": "paint_damage",
     "paint_peel": "paint_damage",
     "paint_chip": "paint_damage",
@@ -303,10 +306,13 @@ class VehicleDamageDetector:
         p_rf = float(self.damage_verifier["rf_model"].predict_proba(feats)[0, 1])
         return w_hgb * p_hgb + w_rf * p_rf
 
-    def detect_damages(self, image_path: str, angle: str = "front") -> Tuple[List[Dict[str, Any]], str, str]:
+    def detect_with_validation(self, image_path: str, angle: str = "front") -> Dict[str, Any]:
         """
-        Detects visible vehicle damage across the 9 standardized categories.
-        Returns: (damages, annotated_image_path, detection_mode).
+        Full validated detection flow:
+        1. Validates blur, lighting, screen/screenshot artifacts, vehicle presence & viewing angle.
+        2. Crops the primary vehicle region (excluding background walls/roads/clutter).
+        3. Runs YOLOv8 -> Roboflow Vision API -> Multi-scale Trained CV+ML detector on cropped ROI.
+        4. Projects boxes back to full-frame coordinates & enriches part + sub-location labels.
         """
         if not os.path.exists(image_path):
             raise FileNotFoundError(f"Image not found at {image_path}")
@@ -316,24 +322,32 @@ class VehicleDamageDetector:
             raise ValueError(f"Unable to decode image from {image_path}")
 
         h, w, _ = image.shape
+        validation = VehicleImageValidator.validate_and_prepare(image, declared_angle=angle)
+        crop_box = validation["crop_box"]
+        roi_img = validation["cropped_bgr"] if validation.get("vehicle_detected") else image
+        offset_x = int(crop_box["x"]) if validation.get("vehicle_detected") else 0
+        offset_y = int(crop_box["y"]) if validation.get("vehicle_detected") else 0
+        rh, rw = roi_img.shape[:2]
+
         damages: List[Dict[str, Any]] = []
         detection_mode = "OPENCV_CV_PIPELINE"
+        detection_failed = False
 
         if self.is_custom_yolo_loaded and self.yolo_model is not None:
             try:
-                results = self.yolo_model.predict(image, conf=0.35, verbose=False)
+                results = self.yolo_model.predict(roi_img, conf=0.32, verbose=False)
                 has_masks = bool(results and getattr(results[0], "masks", None) is not None)
                 detection_mode = "YOLO_SEG_INFERENCE" if has_masks else "YOLO_INFERENCE"
                 for r in results:
-                    boxes = r.boxes
-                    for idx, box in enumerate(boxes):
+                    for idx, box in enumerate(r.boxes):
                         b = box.xyxy[0].cpu().numpy().astype(int)
                         cls_id = int(box.cls[0].cpu().numpy())
                         conf = float(box.conf[0].cpu().numpy())
                         raw_name = self.yolo_model.names.get(cls_id, "scratch")
                         dtype = self.normalize_damage_category(str(raw_name))
 
-                        x1, y1 = max(0, int(b[0])), max(0, int(b[1]))
+                        x1 = max(0, min(w - 1, offset_x + int(b[0])))
+                        y1 = max(0, min(h - 1, offset_y + int(b[1])))
                         bw = max(1, min(w - x1, int(b[2] - b[0])))
                         bh = max(1, min(h - y1, int(b[3] - b[1])))
                         area_ratio = (bw * bh) / float(max(1, w * h))
@@ -349,11 +363,15 @@ class VehicleDamageDetector:
                         }
                         if has_masks and r.masks is not None and idx < len(r.masks.xyn):
                             poly = r.masks.xyn[idx]
-                            item["mask_polygon"] = [[round(float(px), 4), round(float(py), 4)] for px, py in poly[:24]]
+                            item["mask_polygon"] = [
+                                [round((offset_x + float(px) * rw) / max(1, w), 4), round((offset_y + float(py) * rh) / max(1, h), 4)]
+                                for px, py in poly[:24]
+                            ]
                         damages.append(item)
             except Exception as exc:
-                print(f"[AI DAMAGE] YOLO inference warning ({exc}); using OpenCV CV pipeline.")
+                print(f"[AI DAMAGE] YOLO inference warning ({exc}); checking Roboflow/CV pipeline.")
                 detection_mode = "OPENCV_CV_PIPELINE"
+                detection_failed = True
                 damages = []
 
         if detection_mode == "OPENCV_CV_PIPELINE":
@@ -363,12 +381,28 @@ class VehicleDamageDetector:
                 detection_mode = "ROBOFLOW_API"
 
         if detection_mode == "OPENCV_CV_PIPELINE":
-            preprocessed = self.preprocess_image(image)
-            damages = self._cv_feature_detection(preprocessed, angle=angle, raw_image=image)
-            if self.is_verifier_loaded:
-                detection_mode = "TRAINED_CV_PIPELINE"
+            try:
+                preprocessed = self.preprocess_image(roi_img)
+                raw_roi_damages = self._cv_feature_detection(preprocessed, angle=angle, raw_image=roi_img)
+                damages = []
+                for item in raw_roi_damages:
+                    bx = item["bounding_box"]
+                    fx = max(0, min(w - 1, offset_x + bx["x"]))
+                    fy = max(0, min(h - 1, offset_y + bx["y"]))
+                    fw = max(1, min(w - fx, bx["w"]))
+                    fh = max(1, min(h - fy, bx["h"]))
+                    item_copy = dict(item)
+                    item_copy["bounding_box"] = {"x": fx, "y": fy, "w": fw, "h": fh}
+                    item_copy["damage_coordinates"] = self._normalized_coords(fx, fy, fw, fh, w, h)
+                    damages.append(item_copy)
+                if self.is_verifier_loaded:
+                    detection_mode = "TRAINED_CV_PIPELINE"
+            except Exception as exc:
+                print(f"[AI DAMAGE] Local CV detection error: {exc}")
+                detection_failed = True
+                damages = []
 
-        # Phase 3: Localize every damage finding to an exact standardized vehicle body part
+        # Localize every damage finding to an exact standardized vehicle body part & sub-location
         if damages:
             damages = self.part_localizer.localize_damages(image, damages, angle=angle)
 
@@ -378,7 +412,21 @@ class VehicleDamageDetector:
         annotated_path = str(out_dir / f"annotated_{Path(image_path).name}")
         cv2.imwrite(annotated_path, annotated_img)
 
-        return damages, annotated_path, detection_mode
+        return {
+            "damages": damages,
+            "annotated_path": annotated_path,
+            "detection_mode": detection_mode,
+            "detection_failed": detection_failed,
+            "validation": validation,
+        }
+
+    def detect_damages(self, image_path: str, angle: str = "front") -> Tuple[List[Dict[str, Any]], str, str]:
+        """
+        Detects visible vehicle damage across the 10 standardized categories.
+        Returns: (damages, annotated_image_path, detection_mode).
+        """
+        res = self.detect_with_validation(image_path, angle=angle)
+        return res["damages"], res["annotated_path"], res["detection_mode"]
 
     def _classify_cv_region(
         self,
@@ -438,21 +486,25 @@ class VehicleDamageDetector:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
-        # Combine dark cracks/scratches (blackhat) & bright paint/scrape reflections (tophat)
+        # Combine fine scratches/cracks & larger panel dents/crush deformations
         k_size = max(9, int(min(h, w) * 0.06) | 1)
+        k_coarse = max(17, int(min(h, w) * 0.14) | 1)
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k_size, k_size))
+        kernel_coarse = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_coarse, k_coarse))
         blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
         tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
-        combined = cv2.addWeighted(blackhat, 0.65, tophat, 0.65, 0)
+        bh_coarse = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel_coarse)
+        comb_fine = cv2.addWeighted(blackhat, 0.65, tophat, 0.65, 0)
+        combined = np.maximum(comb_fine, (bh_coarse * 0.78).astype(np.uint8))
 
         _, thresh = cv2.threshold(combined, 50, 255, cv2.THRESH_BINARY)
         edges = cv2.Canny(gray, 80, 185)
         contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
         min_area = max(90.0, float(w * h) * 0.0014)
-        max_area = float(w * h) * 0.14
-        margin_x = int(w * 0.04)
-        margin_y = int(h * 0.04)
+        max_area = float(w * h) * 0.42
+        margin_x = int(w * 0.03)
+        margin_y = int(h * 0.03)
         damages: List[Dict[str, Any]] = []
 
         for cnt in contours:
@@ -460,10 +512,9 @@ class VehicleDamageDetector:
             if not (min_area <= area <= max_area):
                 continue
             x, y, bw, bh = cv2.boundingRect(cnt)
-            # Exclude outer frame borders, long whole-panel seams, roof silhouettes, and wide horizontal lines
             if x <= margin_x or y <= margin_y or (x + bw) >= (w - margin_x) or (y + bh) >= (h - margin_y):
                 continue
-            if bw > (w * 0.45) and bh > (h * 0.35):
+            if bw > (w * 0.72) and bh > (h * 0.62):
                 continue
 
             roi_gray = gray[y:y + bh, x:x + bw]
@@ -500,7 +551,8 @@ class VehicleDamageDetector:
             verifier_prob = self._verify_candidate_damage(raw_image if raw_image is not None else image, bbox_dict)
             if verifier_prob is not None:
                 threshold = float((self.damage_verifier or {}).get("threshold", 0.60))
-                if verifier_prob < threshold:
+                severe_fracture = (edge_density >= 0.22 and contrast_peak >= 85.0 and verifier_prob >= 0.42)
+                if verifier_prob < threshold and not severe_fracture:
                     continue
                 conf = min(0.95, round(0.55 * verifier_prob + 0.45 * conf, 3))
 

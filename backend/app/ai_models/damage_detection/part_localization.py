@@ -209,13 +209,40 @@ class VehiclePartLocalizer:
             return ("Front-left wheel" if cx < 0.5 else "Front-right wheel"), 0.74
         return ("Windshield" if (dtype == "crack" and cy < 0.45) else ("Bonnet" if cy < 0.6 else "Front bumper")), 0.66
 
+    @staticmethod
+    def _compute_sub_location(part_name: str, coords: Dict[str, float]) -> Tuple[str, str]:
+        """Returns granular sub-location (e.g. 'Left side', 'Centre', 'Right side') & readable label."""
+        cx = float(coords.get("x_center", 0.5))
+        cy = float(coords.get("y_center", 0.5))
+        horiz = "Left side" if cx < 0.38 else ("Right side" if cx > 0.62 else "Centre")
+        vert = "Upper" if cy < 0.42 else ("Lower" if cy > 0.68 else "Mid")
+
+        display_aliases = {
+            "Front-left wheel": "Left front tyre",
+            "Front-right wheel": "Right front tyre",
+            "Rear-left wheel": "Left rear tyre",
+            "Rear-right wheel": "Right rear tyre",
+            "Left front door": "Front left door",
+            "Right front door": "Front right door",
+            "Left rear door": "Rear left door",
+            "Right rear door": "Rear right door",
+        }
+        base_disp = display_aliases.get(part_name, part_name)
+
+        if "bumper" in part_name.lower() or "bonnet" in part_name.lower() or "windshield" in part_name.lower() or "roof" in part_name.lower():
+            return horiz, f"{base_disp} \u2013 {horiz}"
+        if "door" in part_name.lower():
+            loc = f"{vert} {horiz.lower()}"
+            return loc, f"{base_disp} \u2013 {loc}"
+        return horiz, base_disp
+
     def localize_damages(
         self,
         image: np.ndarray,
         damages: List[Dict[str, Any]],
         angle: str = "front",
     ) -> List[Dict[str, Any]]:
-        """Enriches each damage dictionary with `vehicle_part`, `part_confidence`, and `part_localization_method`."""
+        """Enriches each damage dictionary with `vehicle_part`, `location`, `part_display`, `part_confidence`, and method."""
         part_boxes = self.detect_parts_yolo(image)
         for dmg in damages:
             bbox = dmg["bounding_box"]
@@ -230,21 +257,23 @@ class VehiclePartLocalizer:
                         best_score = iou
                         best_part = pb
 
-            if dmg.get("vehicle_part") in STANDARD_VEHICLE_PARTS and dmg.get("part_confidence") is not None:
-                continue
+            if not (dmg.get("vehicle_part") in STANDARD_VEHICLE_PARTS and dmg.get("part_confidence") is not None):
+                if best_part is not None and best_score >= 0.15:
+                    dmg["vehicle_part"] = best_part["vehicle_part"]
+                    dmg["part_confidence"] = round(float(best_part["confidence"]), 3)
+                    dmg["part_localization_method"] = "YOLO_PART_SEG"
+                else:
+                    part_name, p_conf = self._map_by_geometry(
+                        bbox=bbox,
+                        coords=coords,
+                        angle=angle,
+                        damage_type=str(dmg.get("damage_type", "")),
+                    )
+                    dmg["vehicle_part"] = part_name
+                    dmg["part_confidence"] = round(p_conf, 3)
+                    dmg["part_localization_method"] = "PERSPECTIVE_PART_MAP"
 
-            if best_part is not None and best_score >= 0.15:
-                dmg["vehicle_part"] = best_part["vehicle_part"]
-                dmg["part_confidence"] = round(float(best_part["confidence"]), 3)
-                dmg["part_localization_method"] = "YOLO_PART_SEG"
-            else:
-                part_name, p_conf = self._map_by_geometry(
-                    bbox=bbox,
-                    coords=coords,
-                    angle=angle,
-                    damage_type=str(dmg.get("damage_type", "")),
-                )
-                dmg["vehicle_part"] = part_name
-                dmg["part_confidence"] = round(p_conf, 3)
-                dmg["part_localization_method"] = "PERSPECTIVE_PART_MAP"
+            loc, disp = self._compute_sub_location(str(dmg["vehicle_part"]), coords)
+            dmg["location"] = loc
+            dmg["part_display"] = disp
         return damages

@@ -141,32 +141,32 @@ class _Vehicle3DViewerState extends State<Vehicle3DViewer> {
     return _all16Parts.map((part) {
       final partDamages = damages
           .cast<Map<String, dynamic>>()
-          .where((d) => (d['vehicle_part'] ?? '').toString().toLowerCase() == part.toLowerCase())
+          .where((d) => (d['vehicle_part'] ?? '').toString().split('\u2013').first.trim().toLowerCase() == part.toLowerCase())
           .toList();
 
       final photoPair = inspectedParts[part];
       if (partDamages.isNotEmpty) {
         Map<String, dynamic>? chosen;
         String chosenStatus = 'existing';
-        String chosenVerdict = 'EXISTING DAMAGE';
+        String chosenVerdict = 'PRE-EXISTING DAMAGE';
 
         for (final d in partDamages) {
           final cls = (d['classification_status'] ?? '').toString().toUpperCase();
-          final isNew = d['is_new_damage'] == true || cls.contains('POSSIBLE NEW');
+          final isNew = d['is_new_damage'] == true || (cls.contains('NEW DAMAGE') && !cls.contains('NO NEW DAMAGE'));
           if (isNew) {
             chosen = d;
             chosenStatus = 'possible_new';
-            chosenVerdict = 'POSSIBLE NEW DAMAGE';
+            chosenVerdict = (d['classification_status'] ?? 'NEW DAMAGE DETECTED').toString();
             break;
           }
         }
         if (chosen == null) {
           for (final d in partDamages) {
             final cls = (d['classification_status'] ?? '').toString().toUpperCase();
-            if (cls.contains('UNCERTAIN')) {
+            if (cls.contains('UNCERTAIN') || cls.contains('INCONCLUSIVE')) {
               chosen = d;
               chosenStatus = 'uncertain';
-              chosenVerdict = 'UNCERTAIN / NEEDS MANUAL REVIEW';
+              chosenVerdict = (d['classification_status'] ?? 'INCONCLUSIVE \u2013 MANUAL REVIEW REQUIRED').toString();
               break;
             }
           }
