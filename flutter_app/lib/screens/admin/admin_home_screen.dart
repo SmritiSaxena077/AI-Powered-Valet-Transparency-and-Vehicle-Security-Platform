@@ -24,6 +24,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
 
   Map<String, dynamic> _kpis = {};
   Map<String, dynamic> _reportData = {};
+  Map<String, dynamic> _handoversMonitor = {};
   String _reportPeriod = 'daily';
   DateTime _reportDate = DateTime.now();
 
@@ -74,6 +75,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
         ApiService.getAdminHistory(search: _historySearchCtrl.text),
         ApiService.getSecurityAlerts(),
         ApiService.getAdminSettings(),
+        ApiService.getAdminHandoversMonitor(),
       ]);
       if (!mounted) return;
       final settingsMap = results[7] as Map<String, dynamic>;
@@ -86,6 +88,7 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
         _history = results[5] as List<dynamic>;
         _alerts = results[6] as List<dynamic>;
         _requireStaffApproval = settingsMap['require_staff_approval'] != false;
+        _handoversMonitor = results[8] as Map<String, dynamic>;
       });
     } catch (e) {
       _snack(e.toString(), isError: true);
@@ -1340,6 +1343,76 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
                 ),
               );
             }),
+          const SizedBox(height: 14),
+          const Text('OTP Verification & Handover Monitor', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 8),
+          Builder(
+            builder: (_) {
+              final hoSummary = (_handoversMonitor['summary'] as Map<String, dynamic>?) ?? {};
+              final hoItems = (_handoversMonitor['items'] as List<dynamic>?) ?? [];
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Wrap(
+                        spacing: 18,
+                        runSpacing: 12,
+                        children: [
+                          _repStat('Pending Pickups', '${hoSummary['pending_pickup_requests'] ?? 0}', AppTheme.amberWarning),
+                          _repStat('OTP Verified', '${hoSummary['verified_ready_handovers'] ?? 0}', AppTheme.skyBlue),
+                          _repStat('Handed Over', '${hoSummary['completed_handovers'] ?? 0}', AppTheme.emeraldGreen),
+                          _repStat('Failed OTPs', '${hoSummary['failed_otp_attempts'] ?? 0}', AppTheme.alertCoral),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  if (hoItems.isEmpty)
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Text('No pickup or OTP handover activity yet.', style: TextStyle(color: AppTheme.mutedCol(context))),
+                      ),
+                    )
+                  else
+                    ...hoItems.take(20).map((raw) {
+                      final m = raw as Map<String, dynamic>;
+                      final otpSt = (m['otp_verification_status'] ?? 'none').toString();
+                      final fails = m['failed_attempts'] ?? 0;
+                      final hoTime = m['handover_timestamp'] != null ? _fmtIso(m['handover_timestamp']) : 'Pending';
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        child: ListTile(
+                          leading: Icon(
+                            otpSt == 'used' || otpSt == 'verified' ? Icons.verified_user_rounded : Icons.pin_outlined,
+                            color: otpSt == 'used' ? AppTheme.emeraldGreen : (otpSt == 'locked' ? AppTheme.alertCoral : AppTheme.skyBlue),
+                          ),
+                          title: Text('${m['vehicle_number']} • ${m['vehicle_model']} (${m['ticket_uuid']})',
+                              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+                          subtitle: Text(
+                            'Staff: ${m['valet_employee_name'] ?? '—'} • Failed OTPs: $fails\nHandover: $hoTime',
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                          trailing: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: AppTheme.skyBlue.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              'OTP: ${otpSt.toUpperCase()}',
+                              style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: AppTheme.skyBlue),
+                            ),
+                          ),
+                        ),
+                      );
+                    }),
+                ],
+              );
+            },
+          ),
           const SizedBox(height: 14),
           const Text('Completed Handovers', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
           const SizedBox(height: 8),

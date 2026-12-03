@@ -3,12 +3,17 @@ import io
 import base64
 from pathlib import Path
 
-def generate_ticket_qr_base64(ticket_uuid: str, pin: str = "1234") -> str:
+def generate_ticket_qr_base64(qr_payload_or_token: str, legacy_pin: str = "") -> str:
     """
-    Generates a high-contrast QR code for digital valet tickets.
-    Returns base64 data URL for instant frontend rendering.
+    Generates a high-contrast QR code encoding ONLY a secure tokenized ticket URL.
+    Never embeds OTPs, static PINs, or sensitive customer information.
     """
-    qr_payload = f"https://valetai.com/ticket/{ticket_uuid}?pin={pin}"
+    raw = (qr_payload_or_token or "").strip()
+    if raw.startswith("http://") or raw.startswith("https://"):
+        qr_payload = raw
+    else:
+        qr_payload = f"https://ai-powered-valet-transparency-and.onrender.com/ticket/{raw}"
+
     qr = qrcode.QRCode(
         version=1,
         error_correction=qrcode.constants.ERROR_CORRECT_M,

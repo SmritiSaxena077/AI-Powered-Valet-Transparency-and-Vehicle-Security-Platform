@@ -148,7 +148,22 @@ CREATE POLICY super_admin_manage_alerts ON public.security_alerts
   USING (public.current_app_role() = 'super_admin')
   WITH CHECK (public.current_app_role() = 'super_admin');
 
--- 8. OTP Hashes are strictly blocked from PostgREST client roles
+-- 8. OTP Hashes are strictly blocked from PostgREST client roles; Handovers & Retrievals follow ops RLS
+CREATE INDEX IF NOT EXISTS idx_otp_verifications_ticket_status ON public.otp_verifications (ticket_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_handover_records_ticket ON public.handover_records (ticket_id, handover_time DESC);
+
+DROP POLICY IF EXISTS ops_access_retrieval_requests ON public.retrieval_requests;
+CREATE POLICY ops_access_retrieval_requests ON public.retrieval_requests
+  FOR ALL TO authenticated
+  USING (public.current_app_role() IN ('super_admin', 'valet_staff'))
+  WITH CHECK (public.current_app_role() IN ('super_admin', 'valet_staff'));
+
+DROP POLICY IF EXISTS ops_access_handovers ON public.handover_records;
+CREATE POLICY ops_access_handovers ON public.handover_records
+  FOR ALL TO authenticated
+  USING (public.current_app_role() IN ('super_admin', 'valet_staff'))
+  WITH CHECK (public.current_app_role() IN ('super_admin', 'valet_staff'));
+
 DROP POLICY IF EXISTS deny_client_otp_access ON public.otp_verifications;
 CREATE POLICY deny_client_otp_access ON public.otp_verifications
   FOR ALL TO authenticated

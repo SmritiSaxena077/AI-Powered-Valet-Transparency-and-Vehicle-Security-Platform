@@ -250,6 +250,9 @@ class HandoverOut(BaseModel):
     customer_name: str
     customer_phone: Optional[str] = None
     staff_id: Optional[int] = None
+    valet_employee_id: Optional[str] = None
+    otp_verified: Optional[bool] = True
+    handover_status: Optional[str] = "completed"
     verification_method: str
     verified_code: Optional[str] = None
     released_slot_number: Optional[str] = None
@@ -542,6 +545,23 @@ class DashboardKPIs(BaseModel):
 class OtpVerifyHandoverRequest(BaseModel):
     otp_code: str = Field(..., min_length=4, max_length=10)
     notes: Optional[str] = None
+
+
+class OtpVerifyOnlyRequest(BaseModel):
+    otp_code: str = Field(..., min_length=6, max_length=6)
+
+
+class ConfirmHandoverRequest(BaseModel):
+    notes: Optional[str] = None
+
+
+class OtpVerifyOnlyResponse(BaseModel):
+    verified: bool
+    message: str
+    ticket_id: int
+    ticket_uuid: str
+    otp_verification_id: int
+    verified_at: datetime
 
 
 class ManagementFallbackHandoverRequest(BaseModel):

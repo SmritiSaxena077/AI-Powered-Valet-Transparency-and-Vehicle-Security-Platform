@@ -5,6 +5,7 @@ import 'package:ai_valet_app/main.dart';
 import 'package:ai_valet_app/providers/auth_provider.dart';
 import 'package:ai_valet_app/providers/theme_provider.dart';
 import 'package:ai_valet_app/screens/auth/login_screen.dart';
+import 'package:ai_valet_app/screens/staff/ticket_detail_sheet.dart';
 import 'package:ai_valet_app/screens/staff/vehicle_registration_screen.dart';
 import 'package:ai_valet_app/widgets/dashboard_charts.dart';
 import 'package:ai_valet_app/widgets/vehicle_3d_viewer.dart';
@@ -105,5 +106,47 @@ void main() {
     expect(find.text('Check-In Activity (7 Days)'), findsOneWidget);
     expect(find.text('Mon'), findsOneWidget);
     expect(find.text('Tue'), findsOneWidget);
+  });
+
+  testWidgets('Verify Customer OTP dialog shows two-step verification with handover initially disabled', (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider(create: (_) => AuthProvider()),
+          ChangeNotifierProvider(create: (_) => ThemeProvider()),
+        ],
+        child: MaterialApp(
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: ElevatedButton(
+                onPressed: () => showHandoverVerificationDialog(
+                  ctx,
+                  ticketId: 1,
+                  plate: 'DL01AB4321',
+                  customerName: 'Arjun Mehta',
+                  ticketUuid: 'TKT-1234ABCD',
+                  slotNumber: 'A-101',
+                ),
+                child: const Text('Open OTP Dialog'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Open OTP Dialog'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Verify Customer OTP'), findsOneWidget);
+    expect(find.textContaining('Vehicle Number: DL01AB4321'), findsOneWidget);
+    expect(find.textContaining('Customer Ticket ID: TKT-1234ABCD'), findsOneWidget);
+    expect(find.text('Enter 6-Digit OTP *'), findsOneWidget);
+    expect(find.text('Verify OTP'), findsOneWidget);
+    expect(find.text('Confirm Final Handover'), findsOneWidget);
+    final confirmBtn = tester.widget<ElevatedButton>(
+      find.widgetWithText(ElevatedButton, 'Confirm Final Handover'),
+    );
+    expect(confirmBtn.onPressed, isNull);
   });
 }

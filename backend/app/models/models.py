@@ -324,8 +324,11 @@ class HandoverRecord(Base):
     customer_name = Column(String(150), nullable=False)
     customer_phone = Column(String(30), nullable=True)
     staff_id = Column(Integer, ForeignKey("valet_staff.id", ondelete="SET NULL"), nullable=True)
+    valet_employee_id = Column(String(40), nullable=True)
     verified_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     otp_id = Column(Integer, ForeignKey("otp_verifications.id", ondelete="SET NULL"), nullable=True)
+    otp_verified = Column(Boolean, default=True)
+    handover_status = Column(String(30), default="completed")
     verification_method = Column(String(30), default="otp")  # otp, management_fallback
     verified_code = Column(String(60), nullable=True)
     released_slot_number = Column(String(30), nullable=True)
@@ -372,19 +375,22 @@ class OtpVerification(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=True, index=True)
     retrieval_request_id = Column(Integer, ForeignKey("retrieval_requests.id", ondelete="SET NULL"), nullable=True)
     otp_hash = Column(String(128), nullable=False)
     salt = Column(String(64), nullable=False)
     expires_at = Column(DateTime, nullable=False)
     attempts_count = Column(Integer, default=0)
     max_attempts = Column(Integer, default=5)
-    status = Column(String(20), default="active", index=True)  # active, verified, expired, locked, fallback_used
-    delivery_channel = Column(String(20), default="sms")
+    locked_until = Column(DateTime, nullable=True)
+    status = Column(String(20), default="active", index=True)  # active, verified, used, expired, invalidated, locked, fallback_used
+    delivery_channel = Column(String(20), default="digital_ticket")
     delivery_status = Column(String(30), default="pending")
     fallback_approved_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     fallback_reason = Column(Text, nullable=True)
     verified_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     verified_at = Column(DateTime, nullable=True)
+    used_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # Relationships

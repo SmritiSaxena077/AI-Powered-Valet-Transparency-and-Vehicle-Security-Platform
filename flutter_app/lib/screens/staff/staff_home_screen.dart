@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../../core/app_theme.dart';
 import '../../providers/auth_provider.dart';
@@ -550,13 +551,14 @@ class _StaffHomeScreenState extends State<StaffHomeScreen> {
                               ElevatedButton.icon(
                                 style: ElevatedButton.styleFrom(backgroundColor: AppTheme.emeraldGreen),
                                 icon: const Icon(Icons.verified_outlined, size: 16),
-                                label: const Text('Hand Over'),
+                                label: const Text('Verify Customer OTP'),
                                 onPressed: () async {
                                   final ok = await showHandoverVerificationDialog(
                                     context,
                                     ticketId: t['id'],
                                     plate: plate,
                                     customerName: (t['customer_name'] ?? 'Customer').toString(),
+                                    ticketUuid: (t['ticket_uuid'] ?? '').toString(),
                                     slotNumber: s['slot_number']?.toString(),
                                   );
                                   if (ok) {
@@ -621,8 +623,18 @@ class _StaffHomeScreenState extends State<StaffHomeScreen> {
                 final status = (q['status'] ?? 'queued').toString();
                 final plate = (q['license_plate'] ?? 'Ticket #${q['ticket_id']}').toString();
                 final slotNum = (q['slot_number'] ?? 'Unassigned').toString();
+                final zoneCode = (q['zone_code'] ?? '—').toString();
                 final floor = (q['floor_level'] ?? '—').toString();
                 final custName = (q['customer_name'] ?? 'Customer').toString();
+                final reqTimeRaw = (q['requested_at'] ?? '').toString();
+                String reqTimeFormatted = 'Just now';
+                if (reqTimeRaw.isNotEmpty) {
+                  try {
+                    reqTimeFormatted = DateFormat('dd MMM, hh:mm a').format(DateTime.parse(reqTimeRaw).toLocal());
+                  } catch (_) {
+                    reqTimeFormatted = reqTimeRaw;
+                  }
+                }
                 final color = AppTheme.statusColor(status);
 
                 return Card(
@@ -662,16 +674,24 @@ class _StaffHomeScreenState extends State<StaffHomeScreen> {
                           children: [
                             const Icon(Icons.location_on_outlined, size: 15, color: AppTheme.skyBlue),
                             const SizedBox(width: 4),
-                            Text(
-                              'Slot $slotNum ($floor) • Ticket ${q['ticket_uuid'] ?? ''}',
-                              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                            Expanded(
+                              child: Text(
+                                'Zone $zoneCode • Slot $slotNum ($floor) • Ticket ${q['ticket_uuid'] ?? ''}',
+                                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                              ),
                             ),
                           ],
                         ),
                         const SizedBox(height: 4),
-                        Text(
-                          'AI Priority: ${q['priority_level']} • ETA ~${q['estimated_retrieval_mins']} min',
-                          style: const TextStyle(fontSize: 12, color: AppTheme.textMuted),
+                        Row(
+                          children: [
+                            const Icon(Icons.schedule_rounded, size: 14, color: AppTheme.amberWarning),
+                            const SizedBox(width: 4),
+                            Text(
+                              'Requested: $reqTimeFormatted • ETA ~${q['estimated_retrieval_mins']} min',
+                              style: const TextStyle(fontSize: 12, color: AppTheme.textMuted),
+                            ),
+                          ],
                         ),
                         const SizedBox(height: 14),
                         Wrap(
@@ -704,25 +724,25 @@ class _StaffHomeScreenState extends State<StaffHomeScreen> {
                                 label: const Text('Ready At Exit'),
                                 onPressed: () => _advanceRetrieval(q['id'], 'ready'),
                               ),
-                            if (status == 'ready' || status == 'on_the_way' || status == 'preparing')
-                              ElevatedButton.icon(
-                                style: ElevatedButton.styleFrom(backgroundColor: AppTheme.emeraldGreen),
-                                icon: const Icon(Icons.verified_user_rounded, size: 17),
-                                label: const Text('OTP Handover'),
-                                onPressed: () async {
-                                  final ok = await showHandoverVerificationDialog(
-                                    context,
-                                    ticketId: q['ticket_id'],
-                                    plate: plate,
-                                    customerName: custName,
-                                    slotNumber: slotNum,
-                                  );
-                                  if (ok) {
-                                    _snack('OTP verified & Slot $slotNum released!');
-                                    _refresh();
-                                  }
-                                },
-                              ),
+                            ElevatedButton.icon(
+                              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.emeraldGreen),
+                              icon: const Icon(Icons.verified_user_rounded, size: 17),
+                              label: const Text('Verify Customer OTP'),
+                              onPressed: () async {
+                                final ok = await showHandoverVerificationDialog(
+                                  context,
+                                  ticketId: q['ticket_id'],
+                                  plate: plate,
+                                  customerName: custName,
+                                  ticketUuid: (q['ticket_uuid'] ?? '').toString(),
+                                  slotNumber: slotNum,
+                                );
+                                if (ok) {
+                                  _snack('OTP verified & Slot $slotNum released!');
+                                  _refresh();
+                                }
+                              },
+                            ),
                           ],
                         ),
                       ],

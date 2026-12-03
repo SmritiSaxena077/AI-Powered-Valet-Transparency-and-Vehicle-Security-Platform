@@ -3,18 +3,22 @@ import time
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.database.session import get_db
 from app.models.models import (
-    ValetTicket, RetrievalRequest, PredictionResult, GpsTracking, Payment
+    ValetTicket, RetrievalRequest, PredictionResult, GpsTracking, Payment, OtpVerification
 )
 from app.services.eta_service import estimate_retrieval_eta
 from app.services.notification_service import NotificationService
+from app.services.otp_service import (
+    OTP_COOKIE_NAME, create_pickup_otp, seal_customer_otp_cookie,
+    unseal_customer_otp_cookie, sync_expiry_if_needed
+)
 from app.routes.payment_routes import ensure_ticket_payment_record
 from app.utils.qr_generator import generate_ticket_qr_base64
 
@@ -80,7 +84,12 @@ def _map_customer_status(ticket: ValetTicket, req: Optional[RetrievalRequest]) -
     return ticket.status.replace("_", " ").title(), ticket.status, 0
 
 
-def _serialize_public_ticket(db: Session, ticket: ValetTicket, base_url: str = "") -> dict:
+def _serialize_public_ticket(
+    db: Session,
+    ticket: ValetTicket,
+    base_url: str = "",
+    otp_cookie_value: Optional[str] = None,
+) -> dict:
     v = ticket.vehicle
     slot = ticket.parking_slot
     req = ticket.retrieval_request
@@ -123,6 +132,45 @@ def _serialize_public_ticket(db: Session, ticket: ValetTicket, base_url: str = "
             before_images.append(item)
 
     status_label, status_stage, step_index = _map_customer_status(ticket, req)
+
+    latest_otp = (
+        db.query(OtpVerification)
+        .filter(OtpVerification.ticket_id == ticket.id)
+        .order_by(OtpVerification.created_at.desc(), OtpVerification.id.desc())
+        .first()
+    )
+    latest_otp = sync_expiry_if_needed(db, latest_otp)
+    now_utc = datetime.now(timezone.utc)
+    otp_status = latest_otp.status if latest_otp else "none"
+    remaining_secs = 0
+    exp_iso = None
+    if latest_otp and latest_otp.expires_at:
+        exp_dt = (
+            latest_otp.expires_at.replace(tzinfo=timezone.utc)
+            if latest_otp.expires_at.tzinfo is None
+            else latest_otp.expires_at.astimezone(timezone.utc)
+        )
+        exp_iso = exp_dt.isoformat()
+        remaining_secs = max(0, int((exp_dt - now_utc).total_seconds()))
+
+    revealed_otp = None
+    if latest_otp and latest_otp.status == "active":
+        revealed_otp = unseal_customer_otp_cookie(
+            otp_cookie_value,
+            ticket.public_access_token or "",
+            latest_otp,
+        )
+
+    handover_otp_block = {
+        "status": otp_status,
+        "otp_code": revealed_otp,
+        "expires_at": exp_iso,
+        "remaining_seconds": remaining_secs if otp_status == "active" else 0,
+        "failed_attempts": latest_otp.attempts_count if latest_otp else 0,
+        "max_attempts": latest_otp.max_attempts if latest_otp else settings.OTP_MAX_ATTEMPTS,
+        "can_resend": ticket.status != "completed" and req is not None and otp_status not in ("verified", "used"),
+        "verified": otp_status in ("verified", "used") or handover is not None,
+    }
 
     return {
         "ticket_uuid": ticket.ticket_uuid,
@@ -171,6 +219,7 @@ def _serialize_public_ticket(db: Session, ticket: ValetTicket, base_url: str = "
         "after_images": after_images,
         "images": before_images + after_images,
         "handover_verified": handover is not None,
+        "handover_otp": handover_otp_block,
         "customer_rating": ticket.customer_rating,
         "customer_feedback": ticket.customer_feedback,
     }
@@ -180,17 +229,26 @@ def _serialize_public_ticket(db: Session, ticket: ValetTicket, base_url: str = "
 def get_public_ticket_data(token: str, request: Request, db: Session = Depends(get_db)):
     """Public token-protected JSON API powering customer browser ticket and Thank You state."""
     ticket = _get_ticket_by_token(db, token)
-    return _serialize_public_ticket(db, ticket, str(request.base_url))
+    return _serialize_public_ticket(
+        db,
+        ticket,
+        str(request.base_url),
+        otp_cookie_value=request.cookies.get(OTP_COOKIE_NAME),
+    )
 
 
 @router.get("/api/public/tickets/{token}/receipt")
 def get_public_payment_receipt(token: str, request: Request, db: Session = Depends(get_db)):
     """Public token-protected itemized payment receipt & QR data."""
     ticket = _get_ticket_by_token(db, token)
-    data = _serialize_public_ticket(db, ticket, str(request.base_url))
+    data = _serialize_public_ticket(
+        db,
+        ticket,
+        str(request.base_url),
+        otp_cookie_value=request.cookies.get(OTP_COOKIE_NAME),
+    )
     qr_b64 = generate_ticket_qr_base64(
-        f"{str(request.base_url).rstrip('/')}/receipt/{ticket.public_access_token}",
-        ticket.ticket_uuid,
+        f"{str(request.base_url).rstrip('/')}/ticket/{ticket.public_access_token}"
     )
     return {
         "company_name": settings.COMPANY_NAME,
@@ -207,11 +265,12 @@ def get_public_payment_receipt(token: str, request: Request, db: Session = Depen
 
 
 @router.post("/api/public/tickets/{token}/request-car", status_code=status.HTTP_201_CREATED)
-def public_request_car(token: str, request: Request, db: Session = Depends(get_db)):
+def public_request_car(token: str, request: Request, response: Response, db: Session = Depends(get_db)):
     """
     Customer clicks REQUEST MY CAR in any mobile browser without app login.
-    Requires valid unguessable ticket token, enforces rate limit, computes queue-based ETA,
-    and notifies valet staff immediately.
+    Creates retrieval request, generates a cryptographically random 6-digit OTP
+    (storing ONLY its salted HMAC-SHA256 hash in Supabase), sets a customer-bound
+    encrypted HttpOnly session cookie, and returns OTP + 5-min expiry countdown to the customer.
     """
     client_ip = request.client.host if request.client else "unknown"
     _check_rate_limit(f"req_car:{client_ip}:{token}", max_calls=10, window_secs=60)
@@ -222,11 +281,46 @@ def public_request_car(token: str, request: Request, db: Session = Depends(get_d
 
     existing = db.query(RetrievalRequest).filter(RetrievalRequest.ticket_id == ticket.id).first()
     if existing:
+        active_otp = (
+            db.query(OtpVerification)
+            .filter(OtpVerification.ticket_id == ticket.id, OtpVerification.status == "active")
+            .order_by(OtpVerification.created_at.desc())
+            .first()
+        )
+        active_otp = sync_expiry_if_needed(db, active_otp)
+        revealed = unseal_customer_otp_cookie(
+            request.cookies.get(OTP_COOKIE_NAME),
+            ticket.public_access_token or "",
+            active_otp,
+        )
+        # If retrieval existed without an active OTP (e.g. desk request or expired OTP), issue a fresh one cleanly
+        if not active_otp or active_otp.status != "active" or revealed is None:
+            active_otp, revealed = create_pickup_otp(db, ticket, existing, channel="digital_ticket")
+            cookie_val = seal_customer_otp_cookie(
+                ticket.public_access_token or "",
+                active_otp.id,
+                revealed,
+                active_otp.expires_at,
+            )
+            response.set_cookie(
+                key=OTP_COOKIE_NAME,
+                value=cookie_val,
+                httponly=True,
+                samesite="lax",
+                max_age=settings.OTP_EXPIRY_MINUTES * 60,
+                path="/",
+            )
+        exp_dt = active_otp.expires_at.replace(tzinfo=timezone.utc) if active_otp.expires_at.tzinfo is None else active_otp.expires_at
+        rem = max(0, int((exp_dt - datetime.now(timezone.utc)).total_seconds()))
         return {
-            "message": "Your pickup request is already active.",
+            "message": "Your pickup request is active. Share your 6-digit OTP with valet staff.",
             "ticket_uuid": ticket.ticket_uuid,
             "status": existing.status,
             "estimated_wait_time_mins": existing.estimated_retrieval_mins,
+            "otp_code": revealed,
+            "otp_status": active_otp.status,
+            "otp_expires_at": exp_dt.isoformat(),
+            "otp_expires_in_seconds": rem,
         }
 
     eta_info = estimate_retrieval_eta(db, ticket)
@@ -261,14 +355,33 @@ def public_request_car(token: str, request: Request, db: Session = Depends(get_d
     db.commit()
     db.refresh(retrieval_req)
 
+    # Server-side 6-digit OTP generation (stored ONLY as keyed HMAC-SHA256 hash in DB)
+    otp_row, otp_code = create_pickup_otp(db, ticket, retrieval_req, channel="digital_ticket")
+    cookie_val = seal_customer_otp_cookie(
+        ticket.public_access_token or "",
+        otp_row.id,
+        otp_code,
+        otp_row.expires_at,
+    )
+    response.set_cookie(
+        key=OTP_COOKIE_NAME,
+        value=cookie_val,
+        httponly=True,
+        samesite="lax",
+        max_age=settings.OTP_EXPIRY_MINUTES * 60,
+        path="/",
+    )
+    exp_dt = otp_row.expires_at.replace(tzinfo=timezone.utc) if otp_row.expires_at.tzinfo is None else otp_row.expires_at
+
     plate = ticket.vehicle.license_plate if ticket.vehicle else ticket.ticket_uuid
     slot_num = ticket.parking_slot.slot_number if ticket.parking_slot else "Unassigned"
     NotificationService.log_activity(
         db,
         action="CUSTOMER_CAR_REQUESTED",
+        activity_type="PICKUP_OTP_GENERATED",
         entity_type="retrieval_request",
         entity_id=retrieval_req.id,
-        details=f"Customer requested car {plate} (Slot {slot_num}) via secure ticket {ticket.ticket_uuid}.",
+        details=f"Customer requested car {plate} (Slot {slot_num}) via secure ticket {ticket.ticket_uuid}. 6-digit OTP generated.",
     )
 
     return {
@@ -278,6 +391,81 @@ def public_request_car(token: str, request: Request, db: Session = Depends(get_d
         "estimated_wait_time_mins": eta_info["estimated_mins"],
         "vehicle_number": plate,
         "parking_slot": slot_num,
+        "otp_code": otp_code,
+        "otp_status": otp_row.status,
+        "otp_expires_at": exp_dt.isoformat(),
+        "otp_expires_in_seconds": settings.OTP_EXPIRY_MINUTES * 60,
+    }
+
+
+@router.post("/api/public/tickets/{token}/resend-otp")
+def public_resend_pickup_otp(token: str, request: Request, response: Response, db: Session = Depends(get_db)):
+    """
+    Secure OTP regeneration for an active pickup request.
+    Invalidates all previous OTPs, enforces rate limits, generates a fresh 6-digit OTP
+    with a 5-minute expiry, stores only its hash, and updates the customer's session cookie.
+    """
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(f"resend_otp:{client_ip}:{token}", max_calls=5, window_secs=300)
+
+    ticket = _get_ticket_by_token(db, token)
+    if ticket.status == "completed":
+        raise HTTPException(status_code=400, detail="Vehicle has already been handed over.")
+
+    req = db.query(RetrievalRequest).filter(
+        RetrievalRequest.ticket_id == ticket.id,
+        RetrievalRequest.status != "delivered",
+    ).first()
+    if not req:
+        raise HTTPException(
+            status_code=400,
+            detail="Please click 'REQUEST MY CAR' first before generating a handover OTP.",
+        )
+
+    verified_existing = (
+        db.query(OtpVerification)
+        .filter(OtpVerification.ticket_id == ticket.id, OtpVerification.status == "verified")
+        .first()
+    )
+    if verified_existing:
+        raise HTTPException(
+            status_code=400,
+            detail="Your OTP is already verified by valet staff. Final handover is in progress.",
+        )
+
+    otp_row, otp_code = create_pickup_otp(db, ticket, req, channel="digital_ticket")
+    cookie_val = seal_customer_otp_cookie(
+        ticket.public_access_token or "",
+        otp_row.id,
+        otp_code,
+        otp_row.expires_at,
+    )
+    response.set_cookie(
+        key=OTP_COOKIE_NAME,
+        value=cookie_val,
+        httponly=True,
+        samesite="lax",
+        max_age=settings.OTP_EXPIRY_MINUTES * 60,
+        path="/",
+    )
+    exp_dt = otp_row.expires_at.replace(tzinfo=timezone.utc) if otp_row.expires_at.tzinfo is None else otp_row.expires_at
+
+    NotificationService.log_activity(
+        db,
+        action="CUSTOMER_OTP_REGENERATED",
+        activity_type="OTP_RESEND",
+        entity_type="valet_ticket",
+        entity_id=ticket.id,
+        details=f"Customer regenerated pickup OTP for {ticket.ticket_uuid}. Previous OTP invalidated.",
+    )
+
+    return {
+        "message": "A new 6-digit handover OTP has been generated (valid for 5 minutes).",
+        "ticket_uuid": ticket.ticket_uuid,
+        "otp_code": otp_code,
+        "otp_status": otp_row.status,
+        "otp_expires_at": exp_dt.isoformat(),
+        "otp_expires_in_seconds": settings.OTP_EXPIRY_MINUTES * 60,
     }
 
 
@@ -328,7 +516,12 @@ def render_public_ticket_page(token: str, request: Request, db: Session = Depend
             status_code=404,
         )
 
-    data = _serialize_public_ticket(db, ticket, str(request.base_url))
+    data = _serialize_public_ticket(
+        db,
+        ticket,
+        str(request.base_url),
+        otp_cookie_value=request.cookies.get(OTP_COOKIE_NAME),
+    )
 
     def _render_gallery(items, empty_msg):
         if not items:
@@ -365,6 +558,24 @@ def render_public_ticket_page(token: str, request: Request, db: Session = Depend
     pay = data["payment"]
     pay_badge = html.escape(str(pay["payment_status"]).upper())
     is_completed = data["status"] == "completed"
+    otp_info = data.get("handover_otp") or {}
+    otp_status = str(otp_info.get("status") or "none")
+    otp_code_val = otp_info.get("otp_code")
+    otp_rem_secs = int(otp_info.get("remaining_seconds") or 0)
+    show_otp_card = (not is_completed) and (not data["can_request_car"] or otp_status != "none")
+    otp_display_text = otp_code_val if otp_code_val else ("VERIFIED" if otp_status in ("verified", "used") else ("EXPIRED" if otp_status == "expired" else ("LOCKED" if otp_status == "locked" else "••••••")))
+    if otp_status == "active" and otp_code_val:
+        otp_note_text = "Please share this OTP with the valet staff to verify your vehicle handover."
+    elif otp_status == "active":
+        otp_note_text = "An active OTP exists for this pickup. Tap 'Generate New OTP' to view a fresh 6-digit code on this device."
+    elif otp_status == "verified":
+        otp_note_text = "OTP VERIFIED BY VALET STAFF! Completing your final vehicle handover..."
+    elif otp_status == "expired":
+        otp_note_text = "Your previous OTP has expired. Tap 'Generate New OTP' below."
+    elif otp_status == "locked":
+        otp_note_text = "Too many incorrect attempts were entered. Tap 'Generate New OTP' below to issue a fresh 6-digit OTP."
+    else:
+        otp_note_text = "Tap 'REQUEST MY CAR' to generate your 6-digit handover OTP."
 
     steps = [
         (1, "Request Received"),
@@ -481,14 +692,8 @@ def render_public_ticket_page(token: str, request: Request, db: Session = Depend
       </div>
 
       <div style="margin-top:12px;font-size:11.5px;color:#94A3B8">
-        Security Note: Handover uses a live 6-digit OTP sent to your registered phone when your vehicle arrives at the exit gate.
+        Security Note: Handover uses a live 6-digit OTP shown below when you tap REQUEST MY CAR.
       </div>
-    </div>
-
-    <div class="card">
-      <h3 class="section-title">WHERE IS MY CAR?</h3>
-      {gps_block}
-      {steps_html}
     </div>
 
     {"" if is_completed else f'''
@@ -498,7 +703,35 @@ def render_public_ticket_page(token: str, request: Request, db: Session = Depend
       </button>
       <div id="feedback" class="feedback">{html.escape(eta_line)}</div>
     </div>
+
+    <div id="otpCard" class="card" style="display:{"block" if show_otp_card else "none"};border-color:#2563EB;background:linear-gradient(135deg,#0B1A34 0%,#111A2E 100%)">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <h3 class="section-title" style="margin:0;color:#38BDF8">HANDOVER OTP VERIFICATION</h3>
+        <span id="otpBadge" class="status-pill" style="margin:0">{html.escape(otp_status.upper())}</span>
+      </div>
+      <div class="grid" style="margin-top:10px">
+        <div class="info-box"><div class="info-label">Vehicle</div><div class="info-val">{html.escape(data["vehicle_number"])} • {html.escape(data["model"])}</div></div>
+        <div class="info-box"><div class="info-label">Parking Slot</div><div class="info-val">{html.escape(data["parking_zone"])} • {html.escape(data["parking_slot"])}</div></div>
+      </div>
+      <div style="margin:14px 0 8px;padding:16px;border-radius:14px;background:#070D1A;border:1px dashed #38BDF8;text-align:center">
+        <div style="font-size:11px;color:#94A3B8;font-weight:700;letter-spacing:1px">YOUR 6-DIGIT HANDOVER OTP</div>
+        <div id="otpDigits" style="font-size:34px;font-weight:900;letter-spacing:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#38BDF8;margin-top:6px">{html.escape(str(otp_display_text))}</div>
+        <div id="otpCountdown" style="margin-top:6px;font-size:12.5px;font-weight:700;color:#10B981"></div>
+      </div>
+      <div id="otpHelp" style="font-size:12.5px;color:#CBD5E1;text-align:center;line-height:1.45;margin-bottom:10px">
+        {html.escape(otp_note_text)}
+      </div>
+      <button id="resendOtpBtn" type="button" class="cta-btn" style="background:#0F172A;border:1px solid #38BDF8;color:#38BDF8;padding:11px;font-size:13px;display:{"none" if otp_status in ("verified","used") else "block"}" onclick="resendOtp()">
+        Generate New / Resend OTP
+      </button>
+    </div>
     '''}
+
+    <div class="card">
+      <h3 class="section-title">WHERE IS MY CAR?</h3>
+      {gps_block}
+      {steps_html}
+    </div>
 
     <div class="card">
       <h3 class="section-title">Before Parking Photographs</h3>
@@ -515,12 +748,81 @@ def render_public_ticket_page(token: str, request: Request, db: Session = Depend
   <script>
     const ticketToken = {repr(token)};
     let selectedRating = {int(data["customer_rating"] or 5)};
+    let currentOtpCode = {repr(otp_code_val)};
+    let otpRemainingSeconds = {int(otp_rem_secs)};
+    let currentOtpStatus = {repr(otp_status)};
 
     function setRating(n) {{
       selectedRating = n;
       document.querySelectorAll('.star-btn').forEach((b, idx) => {{
         b.classList.toggle('active', (idx + 1) <= n);
       }});
+    }}
+
+    function updateOtpCard(otpStatus, otpCode, remainingSecs) {{
+      const card = document.getElementById('otpCard');
+      const digits = document.getElementById('otpDigits');
+      const badge = document.getElementById('otpBadge');
+      const help = document.getElementById('otpHelp');
+      const resendBtn = document.getElementById('resendOtpBtn');
+      const countdown = document.getElementById('otpCountdown');
+      if (!card || !digits || !badge || !help || !countdown) return;
+
+      currentOtpStatus = otpStatus || 'none';
+      if (otpCode) currentOtpCode = otpCode;
+      if (typeof remainingSecs === 'number') otpRemainingSeconds = remainingSecs;
+
+      if (currentOtpStatus !== 'none') {{
+        card.style.display = 'block';
+      }}
+      badge.textContent = currentOtpStatus.toUpperCase();
+
+      if (currentOtpStatus === 'verified' || currentOtpStatus === 'used') {{
+        digits.textContent = 'VERIFIED';
+        digits.style.color = '#10B981';
+        countdown.textContent = 'OTP Verified Successfully';
+        countdown.style.color = '#10B981';
+        help.textContent = 'OTP VERIFIED BY VALET STAFF! Completing your final vehicle handover...';
+        if (resendBtn) resendBtn.style.display = 'none';
+      }} else if (currentOtpStatus === 'expired') {{
+        currentOtpCode = null;
+        digits.textContent = 'EXPIRED';
+        digits.style.color = '#F59E0B';
+        countdown.textContent = 'Expired — tap below to generate a new OTP';
+        countdown.style.color = '#F59E0B';
+        help.textContent = 'Your previous OTP expired. Please generate a new OTP.';
+        if (resendBtn) resendBtn.style.display = 'block';
+      }} else if (currentOtpStatus === 'locked') {{
+        currentOtpCode = null;
+        digits.textContent = 'LOCKED';
+        digits.style.color = '#EF4444';
+        countdown.textContent = 'Locked after max failed attempts';
+        countdown.style.color = '#EF4444';
+        help.textContent = 'Too many wrong attempts entered. Tap Generate New OTP below.';
+        if (resendBtn) resendBtn.style.display = 'block';
+      }} else if (currentOtpStatus === 'active') {{
+        digits.style.color = '#38BDF8';
+        digits.textContent = currentOtpCode || '••••••';
+        help.textContent = currentOtpCode
+          ? 'Please share this OTP with the valet staff to verify your vehicle handover.'
+          : 'An active OTP exists for this pickup. Tap Generate New OTP below to display a fresh code on this device.';
+        if (resendBtn) resendBtn.style.display = 'block';
+      }}
+    }}
+
+    function tickOtpCountdown() {{
+      const countdown = document.getElementById('otpCountdown');
+      if (!countdown) return;
+      if (currentOtpStatus !== 'active') return;
+      if (otpRemainingSeconds <= 0) {{
+        updateOtpCard('expired', null, 0);
+        return;
+      }}
+      const mins = String(Math.floor(otpRemainingSeconds / 60)).padStart(2, '0');
+      const secs = String(otpRemainingSeconds % 60).padStart(2, '0');
+      countdown.style.color = otpRemainingSeconds <= 45 ? '#F59E0B' : '#10B981';
+      countdown.textContent = `Expires in ${{mins}}:${{secs}}`;
+      otpRemainingSeconds -= 1;
     }}
 
     async function submitFeedback() {{
@@ -541,6 +843,13 @@ def render_public_ticket_page(token: str, request: Request, db: Session = Depend
         if (!r.ok) return;
         const d = await r.json();
         document.getElementById('statusLabel').textContent = d.status_label;
+        if (d.handover_otp) {{
+          updateOtpCard(
+            d.handover_otp.status,
+            d.handover_otp.otp_code || currentOtpCode,
+            d.handover_otp.remaining_seconds
+          );
+        }}
         const btn = document.getElementById('requestBtn');
         const fb = document.getElementById('feedback');
         if (btn && fb) {{
@@ -555,7 +864,7 @@ def render_public_ticket_page(token: str, request: Request, db: Session = Depend
               return;
             }}
             if (d.status_stage === 'ready') {{
-              fb.textContent = 'Your vehicle is READY at the Exit Gate! Share your OTP with valet staff.';
+              fb.textContent = 'Your vehicle is READY at the Exit Gate! Please share your 6-digit OTP below with valet staff.';
             }} else if (d.estimated_wait_time_mins != null) {{
               fb.textContent = `Your vehicle will be ready at the exit gate in approximately ${{d.estimated_wait_time_mins}} minutes (estimate).`;
             }}
@@ -575,7 +884,13 @@ def render_public_ticket_page(token: str, request: Request, db: Session = Depend
           headers: {{ 'Content-Type': 'application/json' }}
         }});
         const payload = await res.json();
-        fb.textContent = res.ok ? payload.message : (payload.detail || 'Could not request vehicle.');
+        if (res.ok) {{
+          fb.textContent = payload.message;
+          updateOtpCard(payload.otp_status || 'active', payload.otp_code, payload.otp_expires_in_seconds || 300);
+          tickOtpCountdown();
+        }} else {{
+          fb.textContent = payload.detail || 'Could not request vehicle.';
+        }}
         await refreshStatus();
       }} catch (_) {{
         fb.textContent = 'Network error. Please retry.';
@@ -584,6 +899,36 @@ def render_public_ticket_page(token: str, request: Request, db: Session = Depend
       }}
     }}
 
+    async function resendOtp() {{
+      const resendBtn = document.getElementById('resendOtpBtn');
+      if (resendBtn) {{
+        resendBtn.disabled = true;
+        resendBtn.textContent = 'GENERATING NEW OTP...';
+      }}
+      try {{
+        const res = await fetch(`/api/public/tickets/${{ticketToken}}/resend-otp`, {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }}
+        }});
+        const payload = await res.json();
+        if (res.ok) {{
+          updateOtpCard(payload.otp_status || 'active', payload.otp_code, payload.otp_expires_in_seconds || 300);
+          tickOtpCountdown();
+        }} else {{
+          alert(payload.detail || 'Could not regenerate OTP.');
+        }}
+      }} catch (_) {{
+        alert('Network error generating OTP.');
+      }} finally {{
+        if (resendBtn) {{
+          resendBtn.disabled = false;
+          resendBtn.textContent = 'Generate New / Resend OTP';
+        }}
+      }}
+    }}
+
+    tickOtpCountdown();
+    setInterval(tickOtpCountdown, 1000);
     setInterval(refreshStatus, 4000);
   </script>
 </body>
@@ -599,7 +944,12 @@ def render_public_receipt_page(token: str, request: Request, db: Session = Depen
     except HTTPException:
         return HTMLResponse("<h3>Receipt not found</h3>", status_code=404)
 
-    data = _serialize_public_ticket(db, ticket, str(request.base_url))
+    data = _serialize_public_ticket(
+        db,
+        ticket,
+        str(request.base_url),
+        otp_cookie_value=request.cookies.get(OTP_COOKIE_NAME),
+    )
     pay = data["payment"]
     ticket_url = f"{str(request.base_url).rstrip('/')}/ticket/{token}"
     qr_b64 = generate_ticket_qr_base64(ticket_url, ticket.ticket_uuid)

@@ -12,13 +12,17 @@ from app.models.models import (
 )
 from app.schemas.schemas import (
     RetrievalRequestCreate, RetrievalRequestOut, HandoverOut,
-    OtpVerifyHandoverRequest, ManagementFallbackHandoverRequest
+    OtpVerifyHandoverRequest, OtpVerifyOnlyRequest, ConfirmHandoverRequest,
+    OtpVerifyOnlyResponse, ManagementFallbackHandoverRequest
 )
 from app.core.config import settings
 from app.core.security import require_roles
 from app.services.eta_service import estimate_retrieval_eta
 from app.services.messaging_service import MessagingService
 from app.services.notification_service import NotificationService
+from app.services.otp_service import (
+    hash_otp, create_pickup_otp, verify_otp_for_ticket, consume_verified_otp_atomically
+)
 
 router = APIRouter(prefix="/api/retrieval", tags=["Vehicle Retrieval Queue & OTP Handover"])
 
@@ -34,8 +38,8 @@ STAGE_LABELS = {
 }
 
 
-def _hash_otp(otp: str, salt: str) -> str:
-    return hashlib.sha256(f"{salt}:{otp}".encode("utf-8")).hexdigest()
+def _hash_otp(otp: str, salt: str, ticket_id: int = 0) -> str:
+    return hash_otp(otp, salt, ticket_id)
 
 
 def _mask_phone(phone: Optional[str]) -> str:
@@ -289,13 +293,16 @@ def _finalize_verified_handover(
         customer_name=ticket.customer_name or "Valet Guest",
         customer_phone=ticket.customer_phone,
         staff_id=staff_prof.id if staff_prof else ticket.staff_id,
+        valet_employee_id=staff_prof.employee_code if staff_prof else None,
         verified_by_user_id=user_id,
         otp_id=otp_record.id if otp_record else None,
+        otp_verified=True,
+        handover_status="completed",
         verification_method=method,
         verified_code="OTP-VERIFIED" if method == "otp" else "MGMT-FALLBACK",
         released_slot_number=released_slot_num,
         checkin_time=checkin_t,
-        otp_verified_at=now,
+        otp_verified_at=otp_record.verified_at if (otp_record and otp_record.verified_at) else now,
         handover_time=now,
         total_duration_minutes=total_mins,
         notes=notes or f"Verified via {method.upper()} and handed over cleanly.",
@@ -338,38 +345,19 @@ def initiate_handover_otp(
     if not ticket.customer_phone:
         raise HTTPException(status_code=400, detail="Customer phone number missing; use Management fallback if verified in person.")
 
-    # Expire any prior unused OTPs for this ticket (prevents replay/confusion)
-    for old_otp in (
-        db.query(OtpVerification)
-        .filter(OtpVerification.ticket_id == ticket.id, OtpVerification.status == "active")
-        .all()
-    ):
-        old_otp.status = "expired"
-
-    otp_code = f"{secrets.randbelow(900000) + 100000}"
-    salt = secrets.token_hex(16)
-    now = datetime.now(timezone.utc)
-    expires_at = now + timedelta(minutes=settings.OTP_EXPIRY_MINUTES)
-
     req = db.query(RetrievalRequest).filter(RetrievalRequest.ticket_id == ticket.id).first()
+    if not req:
+        raise HTTPException(
+            status_code=400,
+            detail="Vehicle must have an active pickup request before generating a handover OTP.",
+        )
+
+    # Cryptographically random 6-digit OTP stored ONLY as keyed HMAC-SHA256 hash
+    otp_row, otp_code = create_pickup_otp(db, ticket, req, channel=channel, delivery_status="pending")
     msg_res = MessagingService.send_otp_message(
         db, ticket, otp_code, channel=channel, user_id=int(current_user["sub"])
     )
-
-    otp_row = OtpVerification(
-        ticket_id=ticket.id,
-        retrieval_request_id=req.id if req else None,
-        otp_hash=_hash_otp(otp_code, salt),
-        salt=salt,
-        expires_at=expires_at,
-        attempts_count=0,
-        max_attempts=settings.OTP_MAX_ATTEMPTS,
-        status="active",
-        delivery_channel=channel,
-        delivery_status=msg_res["delivery_status"],
-        created_at=now,
-    )
-    db.add(otp_row)
+    otp_row.delivery_status = msg_res["delivery_status"]
     db.commit()
     db.refresh(otp_row)
 
@@ -381,17 +369,87 @@ def initiate_handover_otp(
         "delivery_channel": channel,
         "delivery_status": msg_res["delivery_status"],
         "sms_configured": msg_res["configured"],
-        "expires_at": expires_at.isoformat(),
+        "expires_at": otp_row.expires_at.isoformat(),
         "max_attempts": otp_row.max_attempts,
         "message": (
-            f"Security OTP sent to {_mask_phone(ticket.customer_phone)}. Ask customer for the 6-digit OTP."
+            f"Security OTP dispatched to {_mask_phone(ticket.customer_phone)} and customer's digital ticket."
             if msg_res["delivery_status"] == "sent"
-            else (
-                "SMS/WhatsApp delivery gateway is not configured or failed. "
-                "Handover remains blocked unless Management approves a logged fallback procedure."
-            )
+            else "Security OTP generated. Ask the customer for the 6-digit OTP shown on their digital parking ticket."
         ),
     }
+
+
+@router.post("/ticket/{ticket_id}/verify-otp", response_model=OtpVerifyOnlyResponse)
+def verify_handover_otp_only(
+    ticket_id: int,
+    payload: OtpVerifyOnlyRequest,
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """
+    Step 1 of Two-Step Atomic Handover:
+    Validates all 6 OTP rules cleanly (correct ticket, active session, not expired, not used,
+    active pickup request, authorized staff). Enables Confirm Final Handover on success WITHOUT
+    prematurely completing handover.
+    """
+    ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found.")
+
+    otp_row = verify_otp_for_ticket(
+        db=db,
+        ticket=ticket,
+        otp_code=payload.otp_code,
+        staff_user_id=int(current_user["sub"]),
+        consume_immediately=False,
+    )
+    return OtpVerifyOnlyResponse(
+        verified=True,
+        message="OTP VERIFIED SUCCESSFULLY",
+        ticket_id=ticket.id,
+        ticket_uuid=ticket.ticket_uuid,
+        otp_verification_id=otp_row.id,
+        verified_at=otp_row.verified_at or datetime.now(timezone.utc),
+    )
+
+
+@router.post("/ticket/{ticket_id}/confirm-handover", response_model=HandoverOut)
+def confirm_final_handover(
+    ticket_id: int,
+    payload: ConfirmHandoverRequest,
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """
+    Step 2 of Two-Step Atomic Handover:
+    Requires prior verified OTP, atomically transitions OTP status='verified' -> 'used'
+    with used_at timestamp, creates HandoverRecord, marks ticket Handed Over, and frees slot.
+    """
+    ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found.")
+    if ticket.status == "completed" and ticket.handover_record:
+        raise HTTPException(status_code=400, detail="Vehicle has already been handed over.")
+
+    req = (
+        db.query(RetrievalRequest)
+        .filter(RetrievalRequest.ticket_id == ticket.id, RetrievalRequest.status != "delivered")
+        .first()
+    )
+    if not req:
+        raise HTTPException(status_code=400, detail="No active pickup request for this vehicle.")
+
+    user_id = int(current_user["sub"])
+    otp_row = consume_verified_otp_atomically(db, ticket, user_id)
+    return _finalize_verified_handover(
+        db=db,
+        ticket=ticket,
+        req=req,
+        user_id=user_id,
+        method="otp",
+        otp_record=otp_row,
+        notes=payload.notes,
+    )
 
 
 @router.post("/ticket/{ticket_id}/verify-handover", response_model=HandoverOut)
@@ -402,70 +460,26 @@ def verify_otp_and_handover(
     db: Session = Depends(get_db)
 ):
     """
-    Validates backend OTP hash, expiry, and retry limit before releasing keys & slot.
-    Blocks handover on invalid, expired, locked, or already-used OTPs.
+    Atomic single-call verify & complete handover endpoint (enforces all 6 validation rules).
     """
     ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found.")
-    if ticket.status == "completed" and ticket.handover_record:
-        raise HTTPException(status_code=400, detail="Vehicle has already been handed over.")
+    user_id = int(current_user["sub"])
 
-    otp_row = (
-        db.query(OtpVerification)
-        .filter(OtpVerification.ticket_id == ticket.id, OtpVerification.status == "active")
-        .order_by(OtpVerification.created_at.desc())
-        .first()
+    otp_row = verify_otp_for_ticket(
+        db=db,
+        ticket=ticket,
+        otp_code=payload.otp_code,
+        staff_user_id=user_id,
+        consume_immediately=True,
     )
-    if not otp_row:
-        raise HTTPException(
-            status_code=400,
-            detail="No active handover OTP found. Click 'Initiate Handover' first.",
-        )
-
-    now = datetime.now(timezone.utc)
-    exp = otp_row.expires_at.replace(tzinfo=timezone.utc) if otp_row.expires_at.tzinfo is None else otp_row.expires_at
-    if now > exp:
-        otp_row.status = "expired"
-        db.commit()
-        raise HTTPException(status_code=400, detail="OTP has expired. Please initiate a fresh OTP.")
-
-    if otp_row.attempts_count >= otp_row.max_attempts:
-        otp_row.status = "locked"
-        db.commit()
-        raise HTTPException(status_code=429, detail="Too many failed OTP attempts. OTP locked — re-initiate or contact Management.")
-
-    submitted_hash = _hash_otp(payload.otp_code.strip(), otp_row.salt)
-    if not hmac.compare_digest(submitted_hash, otp_row.otp_hash):
-        otp_row.attempts_count += 1
-        remaining = max(0, otp_row.max_attempts - otp_row.attempts_count)
-        if remaining == 0:
-            otp_row.status = "locked"
-        db.commit()
-        NotificationService.log_activity(
-            db,
-            action="HANDOVER_OTP_FAILED",
-            user_id=int(current_user["sub"]),
-            entity_type="valet_ticket",
-            entity_id=ticket.id,
-            details=f"Invalid handover OTP attempt on {ticket.ticket_uuid} (remaining={remaining}).",
-        )
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid OTP. Handover remains blocked ({remaining} attempt(s) remaining).",
-        )
-
-    otp_row.status = "verified"
-    otp_row.verified_by_user_id = int(current_user["sub"])
-    otp_row.verified_at = now
-    db.commit()
-
     req = db.query(RetrievalRequest).filter(RetrievalRequest.ticket_id == ticket.id).first()
     return _finalize_verified_handover(
         db=db,
         ticket=ticket,
         req=req,
-        user_id=int(current_user["sub"]),
+        user_id=user_id,
         method="otp",
         otp_record=otp_row,
         notes=payload.notes,

@@ -9,7 +9,7 @@ from app.database.session import get_db
 from app.models.models import (
     User, Customer, Vehicle, ValetStaff, ParkingZone, ParkingSlot, ValetTicket,
     DamageReport, SecurityAlert, RetrievalRequest, HandoverRecord, ActivityLog,
-    Payment, SecuritySetting
+    Payment, SecuritySetting, OtpVerification
 )
 from app.schemas.schemas import (
     DashboardKPIs, StaffCreateAdmin, StaffUpdateAdmin
@@ -17,6 +17,7 @@ from app.schemas.schemas import (
 from app.core.config import settings
 from app.core.security import require_roles, get_password_hash
 from app.services.notification_service import NotificationService
+from app.services.otp_service import sync_expiry_if_needed
 from app.services.supabase_auth_service import SupabaseAuthService
 from app.database.init_db import cleanup_demo_data
 
@@ -843,3 +844,92 @@ def get_system_audit_logs(
         }
         for l in logs
     ]
+
+
+@router.get("/handovers")
+def get_admin_handover_otp_monitor(
+    limit: int = 60,
+    current_user: dict = Depends(require_roles(["super_admin"])),
+    db: Session = Depends(get_db)
+):
+    """
+    Super Admin only: monitors pending pickup requests, OTP verification statuses,
+    failed OTP attempts, valet employee attribution, and completed handovers.
+    NEVER exposes any plaintext customer OTP values.
+    """
+    pending_pickups = db.query(RetrievalRequest).filter(
+        RetrievalRequest.status != "delivered"
+    ).count()
+    completed_cnt = db.query(HandoverRecord).count()
+    total_failed_attempts = db.query(func.coalesce(func.sum(OtpVerification.attempts_count), 0)).scalar() or 0
+    verified_ready_cnt = db.query(OtpVerification).filter(OtpVerification.status == "verified").count()
+
+    # Tickets that either have a pickup request, an OTP verification row, or a completed handover
+    tickets = (
+        db.query(ValetTicket)
+        .filter(
+            or_(
+                ValetTicket.retrieval_request != None,
+                ValetTicket.handover_record != None,
+                ValetTicket.otp_verifications.any(),
+            )
+        )
+        .order_by(ValetTicket.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+
+    items = []
+    for t in tickets:
+        v = t.vehicle
+        req = t.retrieval_request
+        ho = t.handover_record
+        latest_otp = (
+            db.query(OtpVerification)
+            .filter(OtpVerification.ticket_id == t.id)
+            .order_by(OtpVerification.created_at.desc(), OtpVerification.id.desc())
+            .first()
+        )
+        latest_otp = sync_expiry_if_needed(db, latest_otp)
+        failed_for_ticket = (
+            db.query(func.coalesce(func.sum(OtpVerification.attempts_count), 0))
+            .filter(OtpVerification.ticket_id == t.id)
+            .scalar()
+        ) or 0
+
+        emp_name = "—"
+        if ho and ho.staff_id:
+            sp = db.query(ValetStaff).filter(ValetStaff.id == ho.staff_id).first()
+            if sp:
+                emp_name = sp.user.full_name if sp.user else sp.employee_code
+        elif req and req.assigned_staff_id:
+            sp = db.query(ValetStaff).filter(ValetStaff.id == req.assigned_staff_id).first()
+            if sp:
+                emp_name = sp.user.full_name if sp.user else sp.employee_code
+        elif t.staff:
+            emp_name = t.staff.user.full_name if t.staff.user else t.staff.employee_code
+
+        items.append({
+            "ticket_id": t.id,
+            "ticket_uuid": t.ticket_uuid,
+            "vehicle_number": v.license_plate if v else "—",
+            "vehicle_model": f"{v.make} {v.model}".strip() if v else "—",
+            "customer_name": t.customer_name or "Walk-in Guest",
+            "pickup_status": req.status if req else ("delivered" if ho else "none"),
+            "pickup_requested_at": req.requested_at.isoformat() if (req and req.requested_at) else None,
+            "otp_verification_status": latest_otp.status if latest_otp else "none",
+            "failed_attempts": int(failed_for_ticket),
+            "valet_employee_name": emp_name,
+            "handover_status": ho.handover_status if ho else ("pending_verification" if req else "parked"),
+            "handover_timestamp": ho.handover_time.isoformat() if (ho and ho.handover_time) else None,
+        })
+
+    return {
+        "summary": {
+            "pending_pickup_requests": pending_pickups,
+            "verified_ready_handovers": verified_ready_cnt,
+            "completed_handovers": completed_cnt,
+            "failed_otp_attempts": int(total_failed_attempts),
+        },
+        "items": items,
+    }

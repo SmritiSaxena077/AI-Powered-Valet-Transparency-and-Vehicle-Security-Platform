@@ -3,7 +3,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 # Isolate test DB cleanly before importing app modules
 _tmp_dir = tempfile.mkdtemp(prefix="ai_valet_test_")
@@ -259,15 +259,50 @@ def run_all_tests():
     alerts = client.get("/api/security/alerts", headers=admin_hdr).json()
     assert len(alerts) >= 1 and any(a["license_plate"] == "DL01AB4321" for a in alerts)
 
-    # TC 9 & 10: Customer views parking location & requests car -> staff sees pickup request & advances stages
-    pub_json = client.get(f"/api/public/tickets/{pub_token}").json()
+    # TC 9 & 10 (QR & Customer Digital Ticket OTP Workflow — All 14 Scenarios):
+    # 1) QR code encodes ONLY unguessable public ticket link (no static PIN, no OTP)
+    qr_res = client.get(f"/api/tickets/{ticket_id}/qr", headers=staff_hdr)
+    assert qr_res.status_code == 200, qr_res.text
+    qr_json = qr_res.json()
+    assert f"/ticket/{pub_token}" in qr_json["public_ticket_url"]
+    assert "?pin=" not in qr_json["public_ticket_url"]
+
+    # Customer scans QR in isolated customer browser session -> sees vehicle, slot, REQUEST MY CAR, still NOT handed over
+    cust_client = TestClient(app)
+    pub_page0 = cust_client.get(f"/ticket/{pub_token}")
+    assert pub_page0.status_code == 200 and "REQUEST MY CAR" in pub_page0.text and "DL01AB4321" in pub_page0.text
+    pub_json = cust_client.get(f"/api/public/tickets/{pub_token}").json()
     assert pub_json["where_is_my_car"]["gps_available"] is True
-    req_car = client.post(f"/api/public/tickets/{pub_token}/request-car")
+    assert pub_json["status"] == "parked" and pub_json["handover_verified"] is False
+
+    # 2) Customer clicks REQUEST MY CAR -> creates pickup request & generates random 6-digit OTP
+    req_car = cust_client.post(f"/api/public/tickets/{pub_token}/request-car")
     assert req_car.status_code == 201, req_car.text
     assert req_car.json()["estimated_wait_time_mins"] >= 2.0
+    otp1 = req_car.json().get("otp_code")
+    assert otp1 and len(otp1) == 6 and otp1.isdigit(), req_car.text
 
+    # 3 & 4) OTP appears on customer ticket (with cookie session) and expires in ~5 min, NEVER in staff/admin APIs
+    pub_ticket_after_req = cust_client.get(f"/api/public/tickets/{pub_token}").json()
+    assert pub_ticket_after_req["handover_otp"]["status"] == "active"
+    assert pub_ticket_after_req["handover_otp"]["otp_code"] == otp1
+    assert pub_ticket_after_req["handover_otp"]["remaining_seconds"] > 200
+    assert pub_ticket_after_req["status"] == "retrieval_requested"  # NEVER handed over just from QR scan/request
+    pub_html_otp = cust_client.get(f"/ticket/{pub_token}")
+    assert otp1 in pub_html_otp.text and "Please share this OTP with the valet staff" in pub_html_otp.text
+
+    # Resend generates new 6-digit OTP and invalidates old OTP
+    resend_res = cust_client.post(f"/api/public/tickets/{pub_token}/resend-otp")
+    assert resend_res.status_code == 200, resend_res.text
+    otp2 = resend_res.json()["otp_code"]
+    assert otp2 and len(otp2) == 6 and otp2.isdigit()
+    old_otp_fail = client.post(f"/api/retrieval/ticket/{ticket_id}/verify-otp", headers=staff_hdr, json={"otp_code": otp1 if otp1 != otp2 else "000001"})
+    assert old_otp_fail.status_code == 400
+
+    # 5) Valet sees pickup request & queue NEVER exposes otp_code
     q_list = client.get("/api/retrieval/queue", headers=staff_hdr).json()
     assert len(q_list) == 1 and q_list[0]["license_plate"] == "DL01AB4321"
+    assert q_list[0].get("pin_code") is None
     req_id = q_list[0]["id"]
 
     for stage in ("locating", "preparing", "on_the_way", "ready"):
@@ -297,36 +332,106 @@ def run_all_tests():
     assert len(insp["before_parking_photos"]) == 4 and len(insp["after_handover_photos"]) == 1
     assert len(insp["side_by_side_comparison"]) >= 1
 
-    # TC 14 & 15: Staff initiates OTP; wrong OTP is blocked; OTP never shown in API response
-    init_otp = client.post(f"/api/retrieval/ticket/{ticket_id}/initiate-handover", headers=staff_hdr)
-    assert init_otp.status_code == 200
-    assert "otp_code" not in init_otp.json()
+    # 6) Confirm unauthorized/unauthenticated users CANNOT verify handovers or finalize before OTP verification
+    assert client.post(f"/api/retrieval/ticket/{ticket_id}/verify-otp", json={"otp_code": otp2}).status_code == 401
+    assert client.post(f"/api/retrieval/ticket/{ticket_id}/confirm-handover", headers=staff_hdr, json={}).status_code == 400
 
-    wrong_otp = client.post(f"/api/retrieval/ticket/{ticket_id}/verify-handover", headers=staff_hdr, json={"otp_code": "000000"})
-    assert wrong_otp.status_code == 400
+    # Cross-vehicle & no-pickup isolation: register Vehicle B without pickup request -> cannot verify OTP
+    slot_b_id = slots[1]["id"]
+    reg_b = client.post(
+        "/api/tickets/register-vehicle",
+        headers=staff_hdr,
+        json={
+            "customer_name": "Priya Nair",
+            "customer_phone": "+919822223333",
+            "license_plate": "MH12CD9999",
+            "brand": "Honda",
+            "model": "City",
+            "color": "Silver",
+            "vehicle_type": "Sedan",
+            "slot_id": slot_b_id,
+        },
+    ).json()
+    t_b_id = reg_b["id"]
+    assert client.post(f"/api/retrieval/ticket/{t_b_id}/verify-otp", headers=staff_hdr, json={"otp_code": otp2}).status_code == 400
 
-    # Set a deterministic OTP hash directly in DB for verification test (simulating customer reading SMS)
+    # Even if Vehicle B requests pickup, Vehicle A's OTP cannot authorize Vehicle B!
+    cust_b = TestClient(app)
+    req_b = cust_b.post(f"/api/public/tickets/{reg_b['public_access_token']}/request-car")
+    assert req_b.status_code == 201
+    otp_b = req_b.json()["otp_code"]
+    cross_otp_val = otp2 if otp2 != otp_b else "111111"
+    assert client.post(f"/api/retrieval/ticket/{t_b_id}/verify-otp", headers=staff_hdr, json={"otp_code": cross_otp_val}).status_code == 400
+
+    # 7 & 8) Incorrect OTP blocks handover & locks after 5 attempts (1 used above + 3 more + 5th locks); resend unlocks
+    wrong_code = "000000" if otp2 != "000000" else "999999"
+    for attempt_no in range(1, 4):
+        w = client.post(f"/api/retrieval/ticket/{ticket_id}/verify-otp", headers=staff_hdr, json={"otp_code": wrong_code})
+        assert w.status_code == 400 and "Invalid OTP. Please try again." in w.text, w.text
+    w5 = client.post(f"/api/retrieval/ticket/{ticket_id}/verify-otp", headers=staff_hdr, json={"otp_code": wrong_code})
+    assert w5.status_code == 429
+    # Locked OTP blocks even valid code until customer regenerates OTP
+    blocked_valid = client.post(f"/api/retrieval/ticket/{ticket_id}/verify-otp", headers=staff_hdr, json={"otp_code": otp2})
+    assert blocked_valid.status_code == 429
+
+    # Customer regenerates OTP after lockout -> expires it to test expired OTP blocking
+    resend3 = cust_client.post(f"/api/public/tickets/{pub_token}/resend-otp")
+    assert resend3.status_code == 200
     db = SessionLocal()
     otp_row = db.query(OtpVerification).filter(OtpVerification.ticket_id == ticket_id, OtpVerification.status == "active").first()
-    assert otp_row is not None
-    otp_row.otp_hash = _hash_otp("654321", otp_row.salt)
+    assert otp_row is not None and otp_row.vehicle_id == vehicle_id
+    # Confirm NO plaintext otp column stored anywhere on row
+    assert not hasattr(otp_row, "otp_code")
+    otp_row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=10)
     db.commit()
     db.close()
 
-    # TC 16: Verified OTP completes handover and releases parking slot
-    good_otp = client.post(f"/api/retrieval/ticket/{ticket_id}/verify-handover", headers=staff_hdr, json={"otp_code": "654321"})
-    assert good_otp.status_code == 200, good_otp.text
-    assert good_otp.json()["released_slot_number"] == slots[0]["slot_number"]
+    # 9) Expired OTP blocks handover
+    exp_try = client.post(f"/api/retrieval/ticket/{ticket_id}/verify-otp", headers=staff_hdr, json={"otp_code": resend3.json()["otp_code"]})
+    assert exp_try.status_code == 400 and "OTP Expired" in exp_try.text
 
-    # Reuse of already-verified OTP must be blocked
-    reuse_otp = client.post(f"/api/retrieval/ticket/{ticket_id}/verify-handover", headers=staff_hdr, json={"otp_code": "654321"})
-    assert reuse_otp.status_code == 400
+    # Customer generates final fresh valid OTP -> 2-step valet verification & atomic handover!
+    final_otp_res = cust_client.post(f"/api/public/tickets/{pub_token}/resend-otp")
+    assert final_otp_res.status_code == 200
+    final_otp = final_otp_res.json()["otp_code"]
+
+    # Step 1: Verify OTP -> returns "OTP VERIFIED SUCCESSFULLY", vehicle NOT yet handed over
+    step1 = client.post(f"/api/retrieval/ticket/{ticket_id}/verify-otp", headers=staff_hdr, json={"otp_code": final_otp})
+    assert step1.status_code == 200 and step1.json()["message"] == "OTP VERIFIED SUCCESSFULLY"
+    assert cust_client.get(f"/api/public/tickets/{pub_token}").json()["status"] != "completed"
+
+    # Step 2: Confirm Final Handover -> atomically uses OTP, marks Handed Over, saves staff employee ID & frees slot
+    step2 = client.post(f"/api/retrieval/ticket/{ticket_id}/confirm-handover", headers=staff_hdr, json={"notes": "Clean handover"})
+    assert step2.status_code == 200, step2.text
+    assert step2.json()["released_slot_number"] == slots[0]["slot_number"]
+    assert step2.json()["otp_verified"] is True
+    assert step2.json()["valet_employee_id"] == "EMP-101"
+
+    # 10) Reuse / concurrent double handover of already-used OTP must be blocked
+    reuse_step1 = client.post(f"/api/retrieval/ticket/{ticket_id}/verify-otp", headers=staff_hdr, json={"otp_code": final_otp})
+    assert reuse_step1.status_code == 400
+    reuse_step2 = client.post(f"/api/retrieval/ticket/{ticket_id}/confirm-handover", headers=staff_hdr, json={})
+    assert reuse_step2.status_code == 400
+
+    # Also complete Vehicle B single-call handover cleanly so total completed_handovers/slot assertions match Vehicle B released if needed
+    # Wait: let's finish Vehicle B cleanly via verify-handover (also tests atomic verify-handover endpoint!)
+    b_handover = client.post(f"/api/retrieval/ticket/{t_b_id}/verify-handover", headers=staff_hdr, json={"otp_code": otp_b})
+    assert b_handover.status_code == 200 and b_handover.json()["released_slot_number"] == slots[1]["slot_number"]
+
+    # Management Monitor endpoint shows completed handovers, failed OTP attempts & zero plaintext OTPs
+    ho_mon = client.get("/api/admin/handovers", headers=admin_hdr)
+    assert ho_mon.status_code == 200, ho_mon.text
+    mon_data = ho_mon.json()
+    assert mon_data["summary"]["completed_handovers"] == 2
+    assert mon_data["summary"]["failed_otp_attempts"] >= 5
+    mon_txt = ho_mon.text
+    assert final_otp not in mon_txt and otp_b not in mon_txt
 
     # TC 17: Dashboard KPIs & Daily/Weekly/Monthly reports reflect real updates
     k_after = client.get("/api/admin/kpis", headers=admin_hdr).json()
-    assert k_after["total_vehicles"] == 1
+    assert k_after["total_vehicles"] == 2
     assert k_after["currently_parked"] == 0
-    assert k_after["completed_handovers"] == 1
+    assert k_after["completed_handovers"] == 2
     assert k_after["total_revenue"] == 118.0
     assert k_after["daily_revenue"] == 118.0
     assert k_after["weekly_revenue"] == 118.0
@@ -341,7 +446,7 @@ def run_all_tests():
     assert blocked_api.status_code == 403, blocked_api.text
 
     rep_daily = client.get("/api/admin/reports?period=daily", headers=admin_hdr).json()
-    assert rep_daily["total_checkins"] == 1 and rep_daily["completed_handovers"] == 1 and rep_daily["total_revenue"] == 118.0
+    assert rep_daily["total_checkins"] == 2 and rep_daily["completed_handovers"] == 2 and rep_daily["total_revenue"] == 118.0
     rep_old = client.get("/api/admin/reports?period=daily&date_str=2020-01-01", headers=admin_hdr).json()
     assert rep_old["total_checkins"] == 0 and rep_old["total_revenue"] == 0.0
 

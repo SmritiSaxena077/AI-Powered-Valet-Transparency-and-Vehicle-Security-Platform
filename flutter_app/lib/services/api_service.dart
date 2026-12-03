@@ -398,6 +398,28 @@ class ApiService {
     );
   }
 
+  static Future<Map<String, dynamic>> verifyPickupOtp({
+    required int ticketId,
+    required String otpCode,
+  }) async {
+    return Map<String, dynamic>.from(
+      await post('/retrieval/ticket/$ticketId/verify-otp', body: {
+        'otp_code': otpCode,
+      }),
+    );
+  }
+
+  static Future<Map<String, dynamic>> confirmFinalHandover({
+    required int ticketId,
+    String? notes,
+  }) async {
+    return Map<String, dynamic>.from(
+      await post('/retrieval/ticket/$ticketId/confirm-handover', body: {
+        if (notes != null && notes.isNotEmpty) 'notes': notes,
+      }),
+    );
+  }
+
   static Future<Map<String, dynamic>> verifyOtpHandover({
     required int ticketId,
     required String otpCode,
@@ -633,6 +655,10 @@ class ApiService {
 
   static Future<List<dynamic>> getAdminLogs() async {
     return List<dynamic>.from(await get('/admin/logs'));
+  }
+
+  static Future<Map<String, dynamic>> getAdminHandoversMonitor() async {
+    return Map<String, dynamic>.from(await get('/admin/handovers'));
   }
 
   static Future<Map<String, dynamic>> cleanupDemoData() async {

@@ -322,7 +322,8 @@ def get_ticket_qr_code(
 
     token = ticket.public_access_token or ticket.ticket_uuid
     public_url = MessagingService.build_ticket_url(ticket)
-    qr_base64 = generate_ticket_qr_base64(ticket.ticket_uuid, ticket.pin_code or "")
+    # QR encodes ONLY the secure unguessable digital ticket URL (never OTP, PIN, or phone)
+    qr_base64 = generate_ticket_qr_base64(public_url)
     return {
         "ticket_uuid": ticket.ticket_uuid,
         "public_access_token": token,

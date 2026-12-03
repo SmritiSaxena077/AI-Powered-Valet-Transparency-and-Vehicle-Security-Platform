@@ -39,16 +39,21 @@ Future<bool> showHandoverVerificationDialog(
   required int ticketId,
   required String plate,
   required String customerName,
+  String? ticketUuid,
   String? slotNumber,
 }) async {
   final otpCtrl = TextEditingController();
   final notesCtrl = TextEditingController();
   final fallbackReasonCtrl = TextEditingController();
   final isAdmin = context.read<AuthProvider>().isAdmin;
+  final displayTicketId = (ticketUuid != null && ticketUuid.trim().isNotEmpty)
+      ? ticketUuid.trim()
+      : 'TKT-$ticketId';
 
-  bool otpSent = false;
+  bool otpVerified = false;
   bool sendingOtp = false;
-  bool verifying = false;
+  bool verifyingOtp = false;
+  bool completingHandover = false;
   bool showFallback = false;
   String? infoMsg;
   String? errorMsg;
@@ -65,12 +70,15 @@ Future<bool> showHandoverVerificationDialog(
         ),
         title: Row(
           children: [
-            const Icon(Icons.verified_user_rounded, color: AppTheme.emeraldGreen),
+            Icon(
+              otpVerified ? Icons.verified_rounded : Icons.verified_user_rounded,
+              color: AppTheme.emeraldGreen,
+            ),
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                'OTP Handover • $plate',
-                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                'Verify Customer OTP',
+                style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800),
               ),
             ),
           ],
@@ -80,41 +88,109 @@ Future<bool> showHandoverVerificationDialog(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                'Customer: $customerName${slotNumber != null ? '\nSlot $slotNumber releases upon verified OTP handover.' : ''}',
-                style: TextStyle(fontSize: 12.5, color: AppTheme.secondaryText(ctx)),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppTheme.elevatedBg(ctx).withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppTheme.borderCol(ctx)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Vehicle Number: $plate', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                    const SizedBox(height: 2),
+                    Text('Customer Ticket ID: $displayTicketId', style: TextStyle(fontSize: 12, color: AppTheme.skyBlue, fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Customer: $customerName${slotNumber != null ? ' • Slot $slotNumber' : ''}',
+                      style: TextStyle(fontSize: 12, color: AppTheme.secondaryText(ctx)),
+                    ),
+                  ],
+                ),
               ),
               const SizedBox(height: 12),
-              ElevatedButton.icon(
-                onPressed: sendingOtp
-                    ? null
-                    : () async {
-                        setModalState(() {
-                          sendingOtp = true;
-                          errorMsg = null;
-                          infoMsg = null;
-                        });
-                        try {
-                          final res = await ApiService.initiateHandoverOtp(ticketId);
-                          setModalState(() {
-                            sendingOtp = false;
-                            otpSent = true;
-                            infoMsg = (res['message'] ?? 'OTP initiated.').toString();
-                          });
-                        } catch (e) {
-                          setModalState(() {
-                            sendingOtp = false;
-                            errorMsg = e.toString();
-                          });
-                        }
-                      },
-                icon: sendingOtp
-                    ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                    : const Icon(Icons.sms_outlined, size: 18),
-                label: Text(otpSent ? 'Resend Handover OTP' : '1. Initiate Handover (Send OTP)'),
+              TextField(
+                controller: otpCtrl,
+                enabled: !otpVerified && !verifyingOtp && !completingHandover,
+                keyboardType: TextInputType.number,
+                maxLength: 6,
+                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800, letterSpacing: 4),
+                decoration: const InputDecoration(
+                  labelText: 'Enter 6-Digit OTP *',
+                  hintText: '6-digit customer OTP',
+                  counterText: '',
+                  prefixIcon: Icon(Icons.pin_outlined),
+                ),
               ),
-              if (infoMsg != null) ...[
+              const SizedBox(height: 10),
+              if (!otpVerified)
+                SizedBox(
+                  width: double.infinity,
+                  child: ElevatedButton.icon(
+                    onPressed: verifyingOtp
+                        ? null
+                        : () async {
+                            final code = otpCtrl.text.trim();
+                            if (code.length != 6) {
+                              setModalState(() => errorMsg = 'Please enter the exact 6-digit OTP from the customer ticket.');
+                              return;
+                            }
+                            setModalState(() {
+                              verifyingOtp = true;
+                              errorMsg = null;
+                              infoMsg = null;
+                            });
+                            try {
+                              final res = await ApiService.verifyPickupOtp(
+                                ticketId: ticketId,
+                                otpCode: code,
+                              );
+                              setModalState(() {
+                                verifyingOtp = false;
+                                otpVerified = res['verified'] == true;
+                                infoMsg = (res['message'] ?? 'OTP VERIFIED SUCCESSFULLY').toString();
+                              });
+                            } catch (e) {
+                              setModalState(() {
+                                verifyingOtp = false;
+                                errorMsg = e.toString();
+                              });
+                            }
+                          },
+                    icon: verifyingOtp
+                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                        : const Icon(Icons.check_circle_outline_rounded, size: 18),
+                    label: Text(verifyingOtp ? 'Verifying OTP...' : 'Verify OTP'),
+                  ),
+                ),
+              if (otpVerified) ...[
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: AppTheme.emeraldGreen.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: AppTheme.emeraldGreen),
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(Icons.verified_rounded, color: AppTheme.emeraldGreen, size: 20),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'OTP VERIFIED SUCCESSFULLY\nYou may now confirm the final vehicle handover.',
+                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: AppTheme.emeraldGreen),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
                 const SizedBox(height: 10),
+              ],
+              if (!otpVerified && infoMsg != null) ...[
+                const SizedBox(height: 8),
                 Container(
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
@@ -124,40 +200,57 @@ Future<bool> showHandoverVerificationDialog(
                   child: Text(infoMsg!, style: const TextStyle(fontSize: 12)),
                 ),
               ],
-              const SizedBox(height: 12),
-              TextField(
-                controller: otpCtrl,
-                keyboardType: TextInputType.number,
-                maxLength: 6,
-                decoration: const InputDecoration(
-                  labelText: '2. Enter Customer 6-Digit OTP *',
-                  hintText: 'Ask customer for SMS OTP',
-                  counterText: '',
-                ),
-              ),
               const SizedBox(height: 10),
               TextField(
                 controller: notesCtrl,
+                enabled: !completingHandover,
                 decoration: const InputDecoration(labelText: 'Handover Notes (Optional)'),
               ),
-              if (isAdmin) ...[
-                const SizedBox(height: 8),
+              if (!otpVerified)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: sendingOtp
+                        ? null
+                        : () async {
+                            setModalState(() {
+                              sendingOtp = true;
+                              errorMsg = null;
+                            });
+                            try {
+                              final res = await ApiService.initiateHandoverOtp(ticketId);
+                              setModalState(() {
+                                sendingOtp = false;
+                                infoMsg = (res['message'] ?? 'OTP dispatched.').toString();
+                              });
+                            } catch (e) {
+                              setModalState(() {
+                                sendingOtp = false;
+                                errorMsg = e.toString();
+                              });
+                            }
+                          },
+                    icon: const Icon(Icons.sms_outlined, size: 15),
+                    label: Text(sendingOtp ? 'Dispatching...' : 'Send SMS OTP Copy to Phone', style: const TextStyle(fontSize: 11.5)),
+                  ),
+                ),
+              if (isAdmin && !otpVerified) ...[
                 TextButton(
                   onPressed: () => setModalState(() => showFallback = !showFallback),
-                  child: Text(showFallback ? 'Hide Management Fallback' : 'SMS Failed? Management Fallback Override'),
+                  child: Text(showFallback ? 'Hide Management Fallback' : 'Management Audited Fallback Override', style: const TextStyle(fontSize: 11.5)),
                 ),
                 if (showFallback) ...[
                   TextField(
                     controller: fallbackReasonCtrl,
                     decoration: const InputDecoration(
                       labelText: 'Audited Override Reason *',
-                      hintText: 'e.g. Verified physical ID after SMS failure',
+                      hintText: 'e.g. Verified physical ID after OTP issue',
                     ),
                   ),
                   const SizedBox(height: 8),
                   ElevatedButton(
                     style: ElevatedButton.styleFrom(backgroundColor: AppTheme.amberWarning),
-                    onPressed: verifying
+                    onPressed: completingHandover
                         ? null
                         : () async {
                             if (fallbackReasonCtrl.text.trim().length < 5) {
@@ -165,7 +258,7 @@ Future<bool> showHandoverVerificationDialog(
                               return;
                             }
                             setModalState(() {
-                              verifying = true;
+                              completingHandover = true;
                               errorMsg = null;
                             });
                             try {
@@ -177,7 +270,7 @@ Future<bool> showHandoverVerificationDialog(
                               if (ctx.mounted) Navigator.pop(ctx, true);
                             } catch (e) {
                               setModalState(() {
-                                verifying = false;
+                                completingHandover = false;
                                 errorMsg = e.toString();
                               });
                             }
@@ -188,43 +281,51 @@ Future<bool> showHandoverVerificationDialog(
               ],
               if (errorMsg != null) ...[
                 const SizedBox(height: 10),
-                Text(errorMsg!, style: const TextStyle(fontSize: 12, color: AppTheme.alertCoral)),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: AppTheme.alertCoral.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: AppTheme.alertCoral.withValues(alpha: 0.4)),
+                  ),
+                  child: Text(errorMsg!, style: const TextStyle(fontSize: 12, color: AppTheme.alertCoral, fontWeight: FontWeight.w600)),
+                ),
               ],
             ],
           ),
         ),
         actions: [
-          TextButton(onPressed: verifying ? null : () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          TextButton(
+            onPressed: (verifyingOtp || completingHandover) ? null : () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
           ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: AppTheme.emeraldGreen),
-            onPressed: verifying
+            style: ElevatedButton.styleFrom(
+              backgroundColor: otpVerified ? AppTheme.emeraldGreen : Colors.grey.shade700,
+            ),
+            onPressed: (!otpVerified || completingHandover)
                 ? null
                 : () async {
-                    if (otpCtrl.text.trim().length < 4) {
-                      setModalState(() => errorMsg = 'Enter the customer OTP to verify handover.');
-                      return;
-                    }
                     setModalState(() {
-                      verifying = true;
+                      completingHandover = true;
                       errorMsg = null;
                     });
                     try {
-                      await ApiService.verifyOtpHandover(
+                      await ApiService.confirmFinalHandover(
                         ticketId: ticketId,
-                        otpCode: otpCtrl.text.trim(),
                         notes: notesCtrl.text.trim(),
                       );
                       if (ctx.mounted) Navigator.pop(ctx, true);
                     } catch (e) {
                       setModalState(() {
-                        verifying = false;
+                        completingHandover = false;
                         errorMsg = e.toString();
                       });
                     }
                   },
-            child: verifying
+            child: completingHandover
                 ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                : const Text('Verify OTP & Hand Over'),
+                : const Text('Confirm Final Handover'),
           ),
         ],
       ),
@@ -499,7 +600,7 @@ Future<void> showTicketDetailSheet(
                             Text('Zone ${slot['section'] ?? '—'} • ${slot['floor_level'] ?? '—'} • Slot ${slot['slot_number'] ?? 'Pending'}',
                                 style: const TextStyle(fontSize: 12)),
                             const SizedBox(height: 4),
-                            const Text('OTP sent to customer only at handover.', style: TextStyle(fontSize: 11, color: AppTheme.skyBlue)),
+                            const Text('Customer generates 6-digit OTP on this QR ticket when requesting pickup.', style: TextStyle(fontSize: 11, color: AppTheme.skyBlue)),
                           ],
                         ),
                       ),
