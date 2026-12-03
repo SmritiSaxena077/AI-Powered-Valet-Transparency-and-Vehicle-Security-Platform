@@ -198,7 +198,18 @@ async def upload_inspection_image(
         detected_damages, annotated_path, detection_mode = detector.detect_damages(str(saved_path), angle=clean_angle)
         static_annotated_path = f"/static/inspections/{Path(annotated_path).name}"
 
+        is_yolo = detection_mode.startswith("YOLO")
         for dmg in detected_damages:
+            cls_lbl = (
+                ("EXISTING DAMAGE" if is_yolo else "UNCERTAIN / NEEDS MANUAL REVIEW")
+                if norm_type == "ENTRY"
+                else "PENDING_COMPARISON"
+            )
+            summary_lbl = (
+                f"Detected {dmg['severity']} {dmg['damage_type']} on {dmg.get('vehicle_part') or clean_angle} during {norm_type} inspection."
+                if is_yolo
+                else f"CV anomaly candidate ({dmg['damage_type']}) on {dmg.get('vehicle_part') or clean_angle} during {norm_type} scan — review or compare at EXIT."
+            )
             dr = DamageReport(
                 ticket_id=ticket.id,
                 image_id=img_record.id,
@@ -213,10 +224,10 @@ async def upload_inspection_image(
                 damage_coordinates=json.dumps(dmg.get("damage_coordinates")) if dmg.get("damage_coordinates") else None,
                 segmentation_mask=json.dumps(dmg.get("mask_polygon")) if dmg.get("mask_polygon") else None,
                 is_new_damage=False,
-                classification_status="EXISTING DAMAGE" if norm_type == "ENTRY" else "PENDING_COMPARISON",
+                classification_status=cls_lbl,
                 detection_method=detection_mode,
                 annotated_image_path=static_annotated_path,
-                comparison_summary=f"Detected {dmg['severity']} {dmg['damage_type']} on {dmg.get('vehicle_part') or clean_angle} during {norm_type} inspection.",
+                comparison_summary=summary_lbl,
                 created_at=datetime.now(timezone.utc)
             )
             db.add(dr)

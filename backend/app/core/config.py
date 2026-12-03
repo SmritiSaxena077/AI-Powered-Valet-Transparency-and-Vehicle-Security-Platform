@@ -95,7 +95,7 @@ class Settings(BaseSettings):
     VALET_TAX_RATE_PCT: float = float(os.getenv("VALET_TAX_RATE_PCT", 18.0))
 
     # OTP Verification
-    OTP_EXPIRY_MINUTES: int = int(os.getenv("OTP_EXPIRY_MINUTES", 10))
+    OTP_EXPIRY_MINUTES: int = int(os.getenv("OTP_EXPIRY_MINUTES", 5))
     OTP_MAX_ATTEMPTS: int = int(os.getenv("OTP_MAX_ATTEMPTS", 5))
 
     # Payment Gateways (optional; verified via signature/webhook)

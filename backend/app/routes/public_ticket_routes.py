@@ -1,4 +1,5 @@
 import html
+import json
 import time
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
@@ -764,11 +765,11 @@ def render_public_ticket_page(token: str, request: Request, db: Session = Depend
   </div>
 
   <script>
-    const ticketToken = {repr(token)};
+    const ticketToken = {json.dumps(token)};
     let selectedRating = {int(data["customer_rating"] or 5)};
-    let currentOtpCode = {repr(otp_code_val)};
+    let currentOtpCode = {json.dumps(otp_code_val)};
     let otpRemainingSeconds = {int(otp_rem_secs)};
-    let currentOtpStatus = {repr(otp_status)};
+    let currentOtpStatus = {json.dumps(otp_status)};
 
     function setRating(n) {{
       selectedRating = n;
@@ -901,15 +902,19 @@ def render_public_ticket_page(token: str, request: Request, db: Session = Depend
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }}
         }});
-        const payload = await res.json();
+        const rawText = await res.text();
+        let payload = {{}};
+        try {{ payload = rawText ? JSON.parse(rawText) : {{}}; }} catch (_) {{ payload = {{ detail: `Server error (${{res.status}})` }}; }}
         if (res.ok) {{
-          fb.textContent = payload.message;
+          fb.textContent = payload.message || 'Pickup request received.';
           updateOtpCard(payload.otp_status || 'active', payload.otp_code, payload.otp_expires_in_seconds || 300);
           tickOtpCountdown();
+          await refreshStatus();
         }} else {{
           fb.textContent = payload.detail || 'Could not request vehicle.';
+          btn.disabled = false;
+          btn.textContent = 'REQUEST MY CAR';
         }}
-        await refreshStatus();
       }} catch (_) {{
         fb.textContent = 'Network error. Please retry.';
         btn.disabled = false;
@@ -928,7 +933,9 @@ def render_public_ticket_page(token: str, request: Request, db: Session = Depend
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }}
         }});
-        const payload = await res.json();
+        const rawText = await res.text();
+        let payload = {{}};
+        try {{ payload = rawText ? JSON.parse(rawText) : {{}}; }} catch (_) {{ payload = {{ detail: `Server error (${{res.status}})` }}; }}
         if (res.ok) {{
           updateOtpCard(payload.otp_status || 'active', payload.otp_code, payload.otp_expires_in_seconds || 300);
           tickOtpCountdown();

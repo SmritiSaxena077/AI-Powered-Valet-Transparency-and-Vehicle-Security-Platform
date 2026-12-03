@@ -238,14 +238,16 @@ class VehicleDamageDetector:
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k_size, k_size))
         blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
         tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
-        combined = cv2.addWeighted(blackhat, 0.7, tophat, 0.4, 0)
+        combined = cv2.addWeighted(blackhat, 0.65, tophat, 0.65, 0)
 
-        _, thresh = cv2.threshold(combined, 34, 255, cv2.THRESH_BINARY)
-        edges = cv2.Canny(gray, 70, 170)
+        _, thresh = cv2.threshold(combined, 50, 255, cv2.THRESH_BINARY)
+        edges = cv2.Canny(gray, 80, 185)
         contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-        min_area = max(90.0, float(w * h) * 0.0012)
-        max_area = float(w * h) * 0.25
+        min_area = max(90.0, float(w * h) * 0.0014)
+        max_area = float(w * h) * 0.14
+        margin_x = int(w * 0.04)
+        margin_y = int(h * 0.04)
         damages: List[Dict[str, Any]] = []
 
         for cnt in contours:
@@ -253,6 +255,13 @@ class VehicleDamageDetector:
             if not (min_area <= area <= max_area):
                 continue
             x, y, bw, bh = cv2.boundingRect(cnt)
+            # Exclude outer frame borders, long whole-panel seams, roof silhouettes, and wide horizontal lines
+            if x <= margin_x or y <= margin_y or (x + bw) >= (w - margin_x) or (y + bh) >= (h - margin_y):
+                continue
+            if bw > (w * 0.45) and bh > (h * 0.35):
+                continue
+
+            roi_gray = gray[y:y + bh, x:x + bw]
             roi_comb = combined[y:y + bh, x:x + bw]
             roi_edges = edges[y:y + bh, x:x + bw]
             roi_sat = hsv[y:y + bh, x:x + bw, 1]
@@ -260,9 +269,13 @@ class VehicleDamageDetector:
             contrast_peak = float(np.percentile(roi_comb, 90)) if roi_comb.size > 0 else 0.0
             edge_density = float(np.count_nonzero(roi_edges)) / float(max(1, bw * bh))
             sat_mean = float(np.mean(roi_sat)) if roi_sat.size > 0 else 50.0
+            gray_mean = float(np.mean(roi_gray)) if roi_gray.size > 0 else 128.0
+            gray_std = float(np.std(roi_gray)) if roi_gray.size > 0 else 0.0
 
-            # Suppress soft flat lighting gradients with negligible structural edges/contrast
-            if contrast_peak < 36.0 and edge_density < 0.03:
+            # Suppress uniform dark objects (e.g. clean black tyres/window trim) & soft lighting reflections
+            if gray_mean < 60.0 and gray_std < 24.0:
+                continue
+            if contrast_peak < 52.0 or (edge_density < 0.03 and contrast_peak < 65.0):
                 continue
 
             dtype = self._classify_cv_region(

@@ -301,6 +301,8 @@ def run_all_tests():
     cust_client = TestClient(app)
     pub_page0 = cust_client.get(f"/ticket/{pub_token}")
     assert pub_page0.status_code == 200 and "REQUEST MY CAR" in pub_page0.text and "DL01AB4321" in pub_page0.text
+    assert "= None;" not in pub_page0.text, "Invalid JS literal None found in public ticket HTML!"
+    assert "let currentOtpCode = null;" in pub_page0.text
     pub_json = cust_client.get(f"/api/public/tickets/{pub_token}").json()
     assert pub_json["where_is_my_car"]["gps_available"] is True
     assert pub_json["status"] == "parked" and pub_json["handover_verified"] is False
