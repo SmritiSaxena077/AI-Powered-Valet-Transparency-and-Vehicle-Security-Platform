@@ -51,11 +51,9 @@ Future<bool> showHandoverVerificationDialog(
       : 'TKT-$ticketId';
 
   bool otpVerified = false;
-  bool sendingOtp = false;
   bool verifyingOtp = false;
   bool completingHandover = false;
   bool showFallback = false;
-  String? infoMsg;
   String? errorMsg;
 
   final result = await showDialog<bool>(
@@ -140,7 +138,6 @@ Future<bool> showHandoverVerificationDialog(
                             setModalState(() {
                               verifyingOtp = true;
                               errorMsg = null;
-                              infoMsg = null;
                             });
                             try {
                               final res = await ApiService.verifyPickupOtp(
@@ -150,7 +147,6 @@ Future<bool> showHandoverVerificationDialog(
                               setModalState(() {
                                 verifyingOtp = false;
                                 otpVerified = res['verified'] == true;
-                                infoMsg = (res['message'] ?? 'OTP VERIFIED SUCCESSFULLY').toString();
                               });
                             } catch (e) {
                               setModalState(() {
@@ -189,17 +185,6 @@ Future<bool> showHandoverVerificationDialog(
                 ),
                 const SizedBox(height: 10),
               ],
-              if (!otpVerified && infoMsg != null) ...[
-                const SizedBox(height: 8),
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: AppTheme.skyBlue.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(infoMsg!, style: const TextStyle(fontSize: 12)),
-                ),
-              ],
               const SizedBox(height: 10),
               TextField(
                 controller: notesCtrl,
@@ -207,31 +192,11 @@ Future<bool> showHandoverVerificationDialog(
                 decoration: const InputDecoration(labelText: 'Handover Notes (Optional)'),
               ),
               if (!otpVerified)
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    onPressed: sendingOtp
-                        ? null
-                        : () async {
-                            setModalState(() {
-                              sendingOtp = true;
-                              errorMsg = null;
-                            });
-                            try {
-                              final res = await ApiService.initiateHandoverOtp(ticketId);
-                              setModalState(() {
-                                sendingOtp = false;
-                                infoMsg = (res['message'] ?? 'OTP dispatched.').toString();
-                              });
-                            } catch (e) {
-                              setModalState(() {
-                                sendingOtp = false;
-                                errorMsg = e.toString();
-                              });
-                            }
-                          },
-                    icon: const Icon(Icons.sms_outlined, size: 15),
-                    label: Text(sendingOtp ? 'Dispatching...' : 'Send SMS OTP Copy to Phone', style: const TextStyle(fontSize: 11.5)),
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    'Ask the customer for the 6-digit OTP shown on their QR Digital Ticket (or SMS).',
+                    style: TextStyle(fontSize: 11.5, color: AppTheme.mutedCol(ctx)),
                   ),
                 ),
               if (isAdmin && !otpVerified) ...[

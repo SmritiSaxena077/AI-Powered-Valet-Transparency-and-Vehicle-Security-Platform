@@ -75,7 +75,6 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
         ApiService.getAdminHistory(search: _historySearchCtrl.text),
         ApiService.getSecurityAlerts(),
         ApiService.getAdminSettings(),
-        ApiService.getAdminHandoversMonitor(),
       ]);
       if (!mounted) return;
       final settingsMap = results[7] as Map<String, dynamic>;
@@ -88,8 +87,12 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
         _history = results[5] as List<dynamic>;
         _alerts = results[6] as List<dynamic>;
         _requireStaffApproval = settingsMap['require_staff_approval'] != false;
-        _handoversMonitor = results[8] as Map<String, dynamic>;
       });
+      // Optional OTP/handover monitor — never blocks core Management Dashboard if endpoint isn't deployed yet
+      try {
+        final hoMon = await ApiService.getAdminHandoversMonitor();
+        if (mounted) setState(() => _handoversMonitor = hoMon);
+      } catch (_) {}
     } catch (e) {
       _snack(e.toString(), isError: true);
     } finally {

@@ -352,6 +352,42 @@ def initiate_handover_otp(
             detail="Vehicle must have an active pickup request before generating a handover OTP.",
         )
 
+    # Preserve existing active QR digital-ticket OTP if Twilio gateway isn't configured
+    sms_ready = bool(
+        settings.TWILIO_ACCOUNT_SID
+        and settings.TWILIO_AUTH_TOKEN
+        and (
+            (channel == "sms" and settings.TWILIO_SMS_FROM)
+            or (channel == "whatsapp" and settings.TWILIO_WHATSAPP_FROM)
+        )
+        and settings.SMS_PROVIDER != "dev_fallback"
+    )
+    existing_active = (
+        db.query(OtpVerification)
+        .filter(OtpVerification.ticket_id == ticket.id, OtpVerification.status == "active")
+        .order_by(OtpVerification.created_at.desc())
+        .first()
+    )
+    if existing_active and not sms_ready:
+        exp_dt = (
+            existing_active.expires_at.replace(tzinfo=timezone.utc)
+            if existing_active.expires_at.tzinfo is None
+            else existing_active.expires_at
+        )
+        if datetime.now(timezone.utc) <= exp_dt:
+            return {
+                "otp_request_id": existing_active.id,
+                "ticket_id": ticket.id,
+                "ticket_uuid": ticket.ticket_uuid,
+                "masked_phone": _mask_phone(ticket.customer_phone),
+                "delivery_channel": existing_active.delivery_channel,
+                "delivery_status": existing_active.delivery_status,
+                "sms_configured": False,
+                "expires_at": exp_dt.isoformat(),
+                "max_attempts": existing_active.max_attempts,
+                "message": "Active 6-digit OTP is already displayed on the customer's Digital Parking Ticket.",
+            }
+
     # Cryptographically random 6-digit OTP stored ONLY as keyed HMAC-SHA256 hash
     otp_row, otp_code = create_pickup_otp(db, ticket, req, channel=channel, delivery_status="pending")
     msg_res = MessagingService.send_otp_message(

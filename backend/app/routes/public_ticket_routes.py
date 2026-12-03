@@ -14,6 +14,7 @@ from app.models.models import (
     ValetTicket, RetrievalRequest, PredictionResult, GpsTracking, Payment, OtpVerification
 )
 from app.services.eta_service import estimate_retrieval_eta
+from app.services.messaging_service import MessagingService
 from app.services.notification_service import NotificationService
 from app.services.otp_service import (
     OTP_COOKIE_NAME, create_pickup_otp, seal_customer_otp_cookie,
@@ -264,6 +265,21 @@ def get_public_payment_receipt(token: str, request: Request, db: Session = Depen
     }
 
 
+def _maybe_dispatch_sms_otp(db: Session, ticket: ValetTicket, otp_code: str, otp_row: OtpVerification) -> None:
+    """Dispatches an SMS copy of the generated OTP to the customer's phone if Twilio is configured."""
+    if not (settings.TWILIO_ACCOUNT_SID and settings.TWILIO_AUTH_TOKEN and settings.TWILIO_SMS_FROM):
+        return
+    if not ticket.customer_phone or settings.SMS_PROVIDER == "dev_fallback":
+        return
+    try:
+        res = MessagingService.send_otp_message(db, ticket, otp_code, channel="sms")
+        if res.get("delivery_status") == "sent":
+            otp_row.delivery_status = "sent_digital_and_sms"
+            db.commit()
+    except Exception:
+        pass
+
+
 @router.post("/api/public/tickets/{token}/request-car", status_code=status.HTTP_201_CREATED)
 def public_request_car(token: str, request: Request, response: Response, db: Session = Depends(get_db)):
     """
@@ -357,6 +373,7 @@ def public_request_car(token: str, request: Request, response: Response, db: Ses
 
     # Server-side 6-digit OTP generation (stored ONLY as keyed HMAC-SHA256 hash in DB)
     otp_row, otp_code = create_pickup_otp(db, ticket, retrieval_req, channel="digital_ticket")
+    _maybe_dispatch_sms_otp(db, ticket, otp_code, otp_row)
     cookie_val = seal_customer_otp_cookie(
         ticket.public_access_token or "",
         otp_row.id,
@@ -434,6 +451,7 @@ def public_resend_pickup_otp(token: str, request: Request, response: Response, d
         )
 
     otp_row, otp_code = create_pickup_otp(db, ticket, req, channel="digital_ticket")
+    _maybe_dispatch_sms_otp(db, ticket, otp_code, otp_row)
     cookie_val = seal_customer_otp_cookie(
         ticket.public_access_token or "",
         otp_row.id,
