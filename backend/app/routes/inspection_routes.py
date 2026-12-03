@@ -661,12 +661,20 @@ def generate_full_comparison_report(
         else:
             entry_by_angle[img.angle] = img
 
-    matched_angles = [a for a in ALLOWED_INSPECTION_ANGLES if a in entry_by_angle and a in exit_by_angle]
-    if not matched_angles:
+    if not entry_by_angle or not exit_by_angle:
         raise HTTPException(
             status_code=400,
-            detail="Capture at least one matching EXIT angle corresponding to an ENTRY photograph to generate the AI comparison report.",
+            detail="Capture at least one BEFORE (ENTRY) and one AFTER (EXIT) photograph to generate the AI comparison report.",
         )
+
+    matched_angles = [a for a in ALLOWED_INSPECTION_ANGLES if a in entry_by_angle and a in exit_by_angle]
+    angle_pairs = [(a, a) for a in matched_angles]
+    cross_angle_fallback = False
+    if not angle_pairs:
+        first_in = next(iter(entry_by_angle.keys()))
+        first_out = next(iter(exit_by_angle.keys()))
+        angle_pairs = [(first_in, first_out)]
+        cross_angle_fallback = True
 
     all_existing = []
     all_new = []
@@ -690,9 +698,10 @@ def generate_full_comparison_report(
         DamageReport.detection_method == "ALIGNED_AI_COMPARATOR",
     ).delete(synchronize_session=False)
 
-    for ang in matched_angles:
-        in_img = entry_by_angle[ang]
-        out_img = exit_by_angle[ang]
+    for entry_ang, exit_ang in angle_pairs:
+        ang = exit_ang
+        in_img = entry_by_angle[entry_ang]
+        out_img = exit_by_angle[exit_ang]
         p_in = StorageService.ensure_local_image_path(in_img.file_path)
         p_out = StorageService.ensure_local_image_path(out_img.file_path)
         if not p_in or not p_out:
@@ -706,14 +715,20 @@ def generate_full_comparison_report(
             continue
 
         res = comparator.compare_checkin_checkout(p_in, p_out, ticket_id=ticket_id, angle=ang)
+        notes_list = list(res.get("quality_notes") or [])
+        if cross_angle_fallback:
+            notes_list.append(
+                f"Cross-angle comparison used (BEFORE={entry_ang} vs AFTER={exit_ang}); capture matching angles for exact pixel alignment."
+            )
+            res["quality_notes"] = notes_list
         evidence_pairs.append({
-            "angle": ang,
+            "angle": f"{entry_ang} -> {exit_ang}" if cross_angle_fallback else ang,
             "entry_image_url": in_img.file_path,
             "exit_image_url": out_img.file_path,
             "comparison_image_url": res["comparison_image_url"],
             "classification": res["overall_classification"],
             "ssim_score": res["structural_similarity_score"],
-            "quality_notes": res["quality_notes"],
+            "quality_notes": notes_list,
         })
 
         for ex in res["pre_existing_damages"]:

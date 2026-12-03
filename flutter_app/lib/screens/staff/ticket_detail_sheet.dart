@@ -34,6 +34,50 @@ Future<void> _launchExternalUri(BuildContext context, String rawUrl) async {
   }
 }
 
+Future<ImageSource?> pickPhotoSourceSheet(
+  BuildContext context, {
+  String title = 'Choose Photo Source',
+}) async {
+  return showModalBottomSheet<ImageSource>(
+    context: context,
+    backgroundColor: AppTheme.cardBg(context),
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+    ),
+    builder: (ctx) => SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 8),
+            ListTile(
+              leading: const CircleAvatar(
+                backgroundColor: AppTheme.softBlueTint,
+                child: Icon(Icons.photo_camera_rounded, color: AppTheme.skyBlue),
+              ),
+              title: const Text('Take Photo (Camera)', style: TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: const Text('Capture live photo of vehicle', style: TextStyle(fontSize: 12)),
+              onTap: () => Navigator.pop(ctx, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const CircleAvatar(
+                backgroundColor: AppTheme.softBlueTint,
+                child: Icon(Icons.photo_library_outlined, color: AppTheme.emeraldGreen),
+              ),
+              title: const Text('Upload from Gallery', style: TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: const Text('Pick saved vehicle image from device', style: TextStyle(fontSize: 12)),
+              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 Future<bool> showHandoverVerificationDialog(
   BuildContext context, {
   required int ticketId,
@@ -423,23 +467,31 @@ Future<void> showTicketDetailSheet(
             }
           }
 
-          Future<void> captureAfterHandoverPhoto(String angle) async {
+          Future<bool> captureInspectionPhoto({
+            required String angle,
+            bool isEntry = false,
+          }) async {
+            final src = await pickPhotoSourceSheet(
+              ctx,
+              title: isEntry ? 'Capture BEFORE Photo ($angle)' : 'Capture AFTER Photo ($angle)',
+            );
+            if (src == null) return false;
             final picker = ImagePicker();
-            final XFile? pic = await picker.pickImage(source: ImageSource.camera, imageQuality: 85, maxWidth: 1600);
-            if (pic == null) return;
+            final XFile? pic = await picker.pickImage(source: src, imageQuality: 85, maxWidth: 1600);
+            if (pic == null) return false;
             setSheetState(() => capturingAfter = true);
             try {
               final upRes = await ApiService.uploadInspectionPhoto(
                 ticketId: ticketId,
                 filePath: pic.path,
                 angle: angle,
-                phase: 'after_handover',
-                inspectionType: 'EXIT',
+                phase: isEntry ? 'before_parking' : 'after_handover',
+                inspectionType: isEntry ? 'ENTRY' : 'EXIT',
               );
               await loadExtras(setSheetState);
               final loadedBefore = (inspectionData?['before_parking_photos'] as List<dynamic>?) ?? beforePhotos;
-              final hasMatchingEntry = loadedBefore.any((p) => p['angle'] == angle);
-              if (hasMatchingEntry) {
+              final loadedAfter = (inspectionData?['after_handover_photos'] as List<dynamic>?) ?? afterPhotos;
+              if (!isEntry && loadedBefore.isNotEmpty && loadedAfter.isNotEmpty) {
                 await runAutoComparison(setSheetState);
               }
               onUpdated?.call();
@@ -451,12 +503,86 @@ Future<void> showTicketDetailSheet(
                   ),
                 );
               }
+              return true;
             } catch (e) {
               if (ctx.mounted) {
                 ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text('Photo upload error: $e')));
               }
+              return false;
             } finally {
               if (ctx.mounted) setSheetState(() => capturingAfter = false);
+            }
+          }
+
+          Future<void> promptCaptureThenCompare({required bool needEntry}) async {
+            const allAngles = [
+              {'key': 'front', 'label': 'Front'},
+              {'key': 'rear', 'label': 'Rear'},
+              {'key': 'left', 'label': 'Left'},
+              {'key': 'right', 'label': 'Right'},
+              {'key': 'bonnet_windshield', 'label': 'Bonnet & Glass'},
+              {'key': 'wheels_tyres', 'label': 'Wheels & Tyres'},
+              {'key': 'damage', 'label': 'Close-Up'},
+            ];
+            final entryAngles = beforePhotos.map((p) => (p['angle'] ?? '').toString()).toSet();
+            final orderedAngles = needEntry
+                ? allAngles
+                : [
+                    ...allAngles.where((a) => entryAngles.contains(a['key'])),
+                    ...allAngles.where((a) => !entryAngles.contains(a['key'])),
+                  ];
+
+            final selectedAngle = await showModalBottomSheet<String>(
+              context: ctx,
+              backgroundColor: AppTheme.cardBg(ctx),
+              shape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+              ),
+              builder: (mCtx) => SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 16, 18, 20),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        needEntry ? 'Step 1: Capture BEFORE Photo' : 'Step 2: Capture AFTER Photo to Compare',
+                        style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        needEntry
+                            ? 'Select an angle to capture the vehicle condition before parking:'
+                            : 'Select a matching angle (marked ★) to capture the AFTER photo and auto-generate the AI Comparison Report:',
+                        style: TextStyle(fontSize: 12, color: AppTheme.mutedCol(mCtx)),
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final a in orderedAngles)
+                            ActionChip(
+                              avatar: Icon(
+                                entryAngles.contains(a['key']) && !needEntry ? Icons.star_rounded : Icons.add_a_photo_outlined,
+                                size: 16,
+                                color: AppTheme.skyBlue,
+                              ),
+                              label: Text(
+                                (!needEntry && entryAngles.contains(a['key'])) ? '${a['label']} ★' : a['label']!,
+                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                              ),
+                              onPressed: () => Navigator.pop(mCtx, a['key']!),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+            if (selectedAngle != null) {
+              await captureInspectionPhoto(angle: selectedAngle, isEntry: needEntry);
             }
           }
 
@@ -801,7 +927,7 @@ Future<void> showTicketDetailSheet(
                             hasExit ? '$lbl (EXIT ✓)' : (hasEntry ? 'EXIT: $lbl ★' : 'EXIT: $lbl'),
                             style: const TextStyle(fontSize: 11),
                           ),
-                          onPressed: capturingAfter ? null : () => captureAfterHandoverPhoto(k),
+                          onPressed: capturingAfter ? null : () => captureInspectionPhoto(angle: k, isEntry: false),
                         );
                       }),
                   ],
@@ -836,8 +962,23 @@ Future<void> showTicketDetailSheet(
                     );
                   })
                 else ...[
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('BEFORE PARKING', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: AppTheme.skyBlue)),
+                      TextButton.icon(
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: capturingAfter ? null : () => promptCaptureThenCompare(needEntry: true),
+                        icon: const Icon(Icons.add_a_photo_outlined, size: 13),
+                        label: const Text('Add BEFORE Photo', style: TextStyle(fontSize: 11)),
+                      ),
+                    ],
+                  ),
                   if (beforePhotos.isNotEmpty) ...[
-                    const Text('BEFORE PARKING', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: AppTheme.skyBlue)),
                     const SizedBox(height: 6),
                     _photoStrip(ctx, beforePhotos),
                   ],
@@ -849,18 +990,51 @@ Future<void> showTicketDetailSheet(
                   ],
                 ],
 
-                const SizedBox(height: 14),
+                const SizedBox(height: 12),
+                if (beforePhotos.isEmpty || afterPhotos.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      beforePhotos.isEmpty
+                          ? 'Step 1: Add at least 1 BEFORE photo to inspect vehicle condition.'
+                          : 'Tap any EXIT angle above (or tap below) to capture an AFTER photo and generate the AI Comparison Report.',
+                      style: TextStyle(fontSize: 11.5, color: AppTheme.skyBlue, fontWeight: FontWeight.w600),
+                    ),
+                  ),
                 Row(
                   children: [
                     Expanded(
                       child: ElevatedButton.icon(
-                        onPressed: (comparing || beforePhotos.isEmpty || afterPhotos.isEmpty)
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: (beforePhotos.isNotEmpty && afterPhotos.isNotEmpty)
+                              ? AppTheme.electricBlue
+                              : AppTheme.elevatedBg(ctx),
+                        ),
+                        onPressed: (comparing || capturingAfter)
                             ? null
-                            : () => runAutoComparison(setSheetState),
+                            : () async {
+                                if (beforePhotos.isEmpty) {
+                                  await promptCaptureThenCompare(needEntry: true);
+                                  return;
+                                }
+                                if (afterPhotos.isEmpty) {
+                                  await promptCaptureThenCompare(needEntry: false);
+                                  return;
+                                }
+                                await runAutoComparison(setSheetState);
+                              },
                         icon: comparing
                             ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
                             : const Icon(Icons.auto_awesome_rounded, size: 17),
-                        label: Text(comparing ? 'Analyzing ENTRY vs EXIT...' : 'Run AI Damage Comparison Report'),
+                        label: Text(
+                          comparing
+                              ? 'Analyzing ENTRY vs EXIT...'
+                              : (beforePhotos.isEmpty
+                                  ? 'Capture BEFORE Photo First'
+                                  : (afterPhotos.isEmpty
+                                      ? 'Capture AFTER Photo & Run AI Report'
+                                      : 'Run AI Damage Comparison Report')),
+                        ),
                       ),
                     ),
                   ],
@@ -990,11 +1164,46 @@ Future<void> showTicketDetailSheet(
                           icon: const Icon(Icons.verified_user_rounded, size: 18),
                           label: const Text('OTP Handover'),
                           onPressed: () async {
+                            if (afterPhotos.isEmpty || comparisonReport == null || comparisonReport!['has_report'] != true) {
+                              final action = await showDialog<String>(
+                                context: ctx,
+                                builder: (dCtx) => AlertDialog(
+                                  backgroundColor: AppTheme.cardBg(dCtx),
+                                  title: const Text('AFTER Inspection Check'),
+                                  content: Text(
+                                    afterPhotos.isEmpty
+                                        ? 'No AFTER (EXIT) photo has been captured yet for Before vs After AI comparison.'
+                                        : 'AFTER photos exist, but the AI Damage Comparison Report has not been generated yet.',
+                                  ),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(dCtx, 'skip'),
+                                      child: const Text('Continue to OTP'),
+                                    ),
+                                    ElevatedButton(
+                                      onPressed: () => Navigator.pop(dCtx, 'inspect'),
+                                      child: Text(afterPhotos.isEmpty ? 'Capture AFTER & Compare' : 'Run AI Report Now'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                              if (action == null) return;
+                              if (action == 'inspect') {
+                                if (afterPhotos.isEmpty) {
+                                  await promptCaptureThenCompare(needEntry: false);
+                                } else {
+                                  await runAutoComparison(setSheetState);
+                                }
+                                return;
+                              }
+                            }
+                            if (!ctx.mounted) return;
                             final ok = await showHandoverVerificationDialog(
                               ctx,
                               ticketId: ticketId,
                               plate: plate,
                               customerName: custName,
+                              ticketUuid: ticketUuid,
                               slotNumber: slot['slot_number']?.toString(),
                             );
                             if (ok && ctx.mounted) {

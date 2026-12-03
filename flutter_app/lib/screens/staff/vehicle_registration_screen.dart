@@ -99,16 +99,18 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen> {
 
   Future<void> _capturePhoto(String angleKey) async {
     try {
+      final src = await pickPhotoSourceSheet(context, title: 'Capture BEFORE Photo ($angleKey)');
+      if (src == null) return;
       final XFile? photo = await _picker.pickImage(
-        source: ImageSource.camera,
-        imageQuality: 80,
+        source: src,
+        imageQuality: 85,
         maxWidth: 1600,
       );
       if (photo != null && mounted) {
         setState(() => _capturedPhotos[angleKey] = photo.path);
       }
     } catch (e) {
-      _snack('Camera error: $e. Ensure camera permission is enabled.', isError: true);
+      _snack('Photo error: $e. Ensure camera/storage permission is enabled.', isError: true);
     }
   }
 
@@ -464,7 +466,9 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen> {
               children: [
                 OutlinedButton.icon(
                   onPressed: () async {
-                    final XFile? extra = await _picker.pickImage(source: ImageSource.camera, imageQuality: 85, maxWidth: 1600);
+                    final src = await pickPhotoSourceSheet(context, title: 'Add Extra Close-Up Photo');
+                    if (src == null) return;
+                    final XFile? extra = await _picker.pickImage(source: src, imageQuality: 85, maxWidth: 1600);
                     if (extra != null && mounted) {
                       setState(() => _extraDamagePhotos.add(extra.path));
                     }
