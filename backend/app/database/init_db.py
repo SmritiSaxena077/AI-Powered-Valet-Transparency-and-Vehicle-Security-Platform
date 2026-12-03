@@ -61,8 +61,9 @@ def ensure_schema_migrations(target_engine):
                 except Exception:
                     pass
             try:
+                conn.execute(text("DROP INDEX IF EXISTS uq_single_super_admin_role"))
                 conn.execute(text(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_single_super_admin_role ON users (role) WHERE role = 'admin'"
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_single_super_admin_role ON users (is_super_admin) WHERE is_super_admin = TRUE"
                 ))
             except Exception:
                 pass
@@ -219,7 +220,7 @@ def cleanup_demo_data(db, force: bool = False) -> dict:
     archived_demo_backups, removes them without deleting real check-ins or active config,
     and reconciles parking slot occupancy + staff retrieval counters.
     """
-    marker_action = "DEMO_DATA_CLEANED_V2"
+    marker_action = "DEMO_DATA_CLEANED_V3"
     if not force and db.query(ActivityLog).filter(ActivityLog.action == marker_action).first():
         return {"skipped": True, "reason": "Already cleaned."}
 
@@ -340,7 +341,39 @@ def cleanup_demo_data(db, force: bool = False) -> dict:
             summary["deleted_zones"] = 1
             db.commit()
 
-    # 5. Reconcile slot occupied statuses against actual open tickets & reset fake staff retrieval counts
+    # 5. Remove seeded demo users (admin@valetai.com, staff@valetai.com, staff2@valetai.com) cleanly
+    from sqlalchemy import func as sa_func
+    demo_emails = ["admin@valetai.com", "staff@valetai.com", "staff2@valetai.com"]
+    demo_users = db.query(User).filter(sa_func.lower(User.email).in_(demo_emails)).all()
+    if demo_users:
+        db.add(ArchivedDemoBackup(
+            backup_tag=backup_tag,
+            table_name="users_demo",
+            record_count=len(demo_users),
+            payload_json=json.dumps(_serialize_rows(demo_users)),
+        ))
+        for du in demo_users:
+            sp = db.query(ValetStaff).filter(ValetStaff.user_id == du.id).first()
+            if sp:
+                for t in db.query(ValetTicket).filter(ValetTicket.staff_id == sp.id).all():
+                    t.staff_id = None
+                for rr in db.query(RetrievalRequest).filter(RetrievalRequest.assigned_staff_id == sp.id).all():
+                    rr.assigned_staff_id = None
+                for hr in db.query(HandoverRecord).filter(HandoverRecord.staff_id == sp.id).all():
+                    hr.staff_id = None
+                db.delete(sp)
+            for v in db.query(Vehicle).filter(Vehicle.customer_id == du.id).all():
+                v.customer_id = None
+            for t in db.query(ValetTicket).filter(ValetTicket.customer_id == du.id).all():
+                t.customer_id = None
+            for hr in db.query(HandoverRecord).filter(HandoverRecord.verified_by_user_id == du.id).all():
+                hr.verified_by_user_id = None
+            for al in db.query(ActivityLog).filter(ActivityLog.user_id == du.id).all():
+                al.user_id = None
+            db.delete(du)
+        db.commit()
+
+    # 6. Reconcile slot occupied statuses against actual open tickets & reset fake staff retrieval counts
     active_slot_ids = {
         row[0]
         for row in db.query(ValetTicket.slot_id)
@@ -360,7 +393,8 @@ def cleanup_demo_data(db, force: bool = False) -> dict:
         sp.total_retrievals = real_count
 
     db.add(ActivityLog(
-        action=marker_action,
+        action="DEMO_DATA_CLEANED_V3",
+        activity_type="SYSTEM_CLEANUP",
         entity_type="system",
         details=f"Cleaned demo data cleanly ({json.dumps(summary)})",
         created_at=datetime.now(timezone.utc),
@@ -380,29 +414,63 @@ def init_db():
 
     db = SessionLocal()
     try:
-        # Ensure ONE authorized Super Admin exists
+        from sqlalchemy import func as sa_func
+        # 1. Enforce ONLY ONE authorized Super Admin: Smriti Saxena (smritisaxena2007@gmail.com)
         super_email = settings.SUPER_ADMIN_EMAIL.strip().lower()
-        admin_user = db.query(User).filter(User.role == "admin").first()
-        if not admin_user:
-            admin_pw = os.getenv("SUPER_ADMIN_PASSWORD", "admin123")
-            admin_user = User(
+        for other_sa in db.query(User).filter(
+            sa_func.lower(User.email) != super_email,
+            (User.is_super_admin == True) | (User.role.in_(["admin", "super_admin"]))
+        ).all():
+            other_sa.is_super_admin = False
+            if other_sa.role in ("admin", "super_admin"):
+                other_sa.role = "valet_staff"
+        db.commit()
+
+        super_user = db.query(User).filter(sa_func.lower(User.email) == super_email).first()
+        if not super_user:
+            admin_pw = os.getenv("SUPER_ADMIN_PASSWORD", "@password_02")
+            super_user = User(
                 email=super_email,
                 hashed_password=get_password_hash(admin_pw),
-                full_name="Management Head (Super Admin)",
+                full_name=settings.SUPER_ADMIN_NAME,
                 phone=settings.VALET_SUPPORT_PHONE,
-                role="admin",
+                role="super_admin",
                 is_super_admin=True,
+                account_status="active",
                 is_active=True,
             )
-            db.add(admin_user)
+            db.add(super_user)
             db.commit()
-        elif not admin_user.is_super_admin:
-            admin_user.is_super_admin = True
+            db.refresh(super_user)
+        else:
+            super_user.full_name = settings.SUPER_ADMIN_NAME
+            super_user.role = "super_admin"
+            super_user.is_super_admin = True
+            super_user.account_status = "active"
+            super_user.is_active = True
             db.commit()
+
+        # Ensure Super Admin does not carry a valet_staff employee card
+        stale_sa_staff = db.query(ValetStaff).filter(ValetStaff.user_id == super_user.id).first()
+        if stale_sa_staff:
+            db.delete(stale_sa_staff)
+            db.commit()
+
+        # Sync account_status on existing non-admin users & staff profiles cleanly
+        for u in db.query(User).filter(User.id != super_user.id).all():
+            if not u.account_status:
+                u.account_status = "active" if u.is_active else "deactivated"
+            if u.role == "customer":
+                # Keep customer rows out of operations cleanly unless converted
+                pass
+            sp = db.query(ValetStaff).filter(ValetStaff.user_id == u.id).first()
+            if sp and not sp.account_status:
+                sp.account_status = u.account_status
+        db.commit()
 
         _ensure_baseline_infrastructure(db)
         cleanup_res = cleanup_demo_data(db, force=False)
-        print(f"[*] Production DB verified. Cleanup status: {cleanup_res}")
+        print(f"[*] Production DB verified. Super Admin: {super_email} | Cleanup status: {cleanup_res}")
 
     except Exception as e:
         db.rollback()

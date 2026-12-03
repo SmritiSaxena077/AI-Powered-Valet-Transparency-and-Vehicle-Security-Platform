@@ -17,9 +17,12 @@ class User(Base):
     hashed_password = Column(String(255), nullable=False)
     full_name = Column(String(150), nullable=False)
     phone = Column(String(30), nullable=True)
-    role = Column(String(30), default="valet_staff", nullable=False)  # valet_staff, admin
+    role = Column(String(30), default="valet_staff", nullable=False)  # super_admin, valet_staff
     is_super_admin = Column(Boolean, default=False)
+    account_status = Column(String(30), default="active", nullable=False)  # pending, active, deactivated
     is_active = Column(Boolean, default=True)
+    last_login = Column(DateTime, nullable=True)
+    last_active_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -79,6 +82,8 @@ class ValetStaff(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False)
     employee_code = Column(String(50), unique=True, index=True, nullable=False)
     phone_number = Column(String(30), nullable=True)
+    account_status = Column(String(30), default="pending", nullable=False)  # pending, active, deactivated
+    assigned_zone = Column(String(30), nullable=True)
     shift_status = Column(String(30), default="active")  # active, on_break, off_duty
     department = Column(String(60), default="Valet Operations")
     salary_inr = Column(Float, nullable=True)
@@ -412,6 +417,7 @@ class SecuritySetting(Base):
     parked_drift_threshold_meters = Column(Float, default=35.0)
     max_excursion_meters = Column(Float, default=800.0)
     gps_disconnect_timeout_seconds = Column(Integer, default=180)
+    require_staff_approval = Column(Boolean, default=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
@@ -468,6 +474,8 @@ class ActivityLog(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    employee_id = Column(Integer, ForeignKey("valet_staff.id", ondelete="SET NULL"), nullable=True)
+    activity_type = Column(String(60), nullable=True)
     action = Column(String(100), nullable=False)
     entity_type = Column(String(50), nullable=True)
     entity_id = Column(Integer, nullable=True)

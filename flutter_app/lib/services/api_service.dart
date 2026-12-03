@@ -123,9 +123,32 @@ class ApiService {
     return _execute(() => http.delete(uri, headers: _headers(jsonBody: false)));
   }
 
-  // ---- Auth (Valet Staff & Management only) ----
-  static Future<Map<String, dynamic>> login(String email, String password) async {
-    final data = await post('/auth/login', body: {'email': email, 'password': password});
+  // ---- Auth (Valet Staff & Single Super Admin) ----
+  static Future<Map<String, dynamic>> login(String email, String password, {String? portal}) async {
+    final data = await post('/auth/login', body: {
+      'email': email,
+      'password': password,
+      if (portal != null) 'portal': portal,
+    });
+    return Map<String, dynamic>.from(data);
+  }
+
+  static Future<Map<String, dynamic>> registerStaff({
+    required String fullName,
+    required String email,
+    required String phone,
+    required String employeeId,
+    required String password,
+    required String confirmPassword,
+  }) async {
+    final data = await post('/auth/register-staff', body: {
+      'full_name': fullName,
+      'email': email,
+      'phone': phone,
+      'employee_id': employeeId,
+      'password': password,
+      'confirm_password': confirmPassword,
+    });
     return Map<String, dynamic>.from(data);
   }
 
@@ -522,8 +545,34 @@ class ApiService {
     return Map<String, dynamic>.from(await get('/admin/reports?period=$period$dateParam'));
   }
 
-  static Future<List<dynamic>> getAdminStaff() async {
-    return List<dynamic>.from(await get('/admin/staff'));
+  static Future<List<dynamic>> getAdminStaff({String? search, String? statusFilter}) async {
+    final params = <String>[];
+    if (search != null && search.trim().isNotEmpty) params.add('search=${Uri.encodeComponent(search.trim())}');
+    if (statusFilter != null && statusFilter.isNotEmpty) params.add('status_filter=${Uri.encodeComponent(statusFilter)}');
+    final qs = params.isEmpty ? '' : '?${params.join('&')}';
+    return List<dynamic>.from(await get('/admin/staff$qs'));
+  }
+
+  static Future<Map<String, dynamic>> getStaffActivityProfile(int staffId) async {
+    return Map<String, dynamic>.from(await get('/admin/staff/$staffId/activity'));
+  }
+
+  static Future<Map<String, dynamic>> approveAdminStaff(int staffId) async {
+    return Map<String, dynamic>.from(await put('/admin/staff/$staffId/approve'));
+  }
+
+  static Future<Map<String, dynamic>> deactivateAdminStaff(int staffId) async {
+    return Map<String, dynamic>.from(await put('/admin/staff/$staffId/deactivate'));
+  }
+
+  static Future<Map<String, dynamic>> getAdminSettings() async {
+    return Map<String, dynamic>.from(await get('/admin/settings'));
+  }
+
+  static Future<Map<String, dynamic>> updateAdminSettings({required bool requireStaffApproval}) async {
+    return Map<String, dynamic>.from(
+      await put('/admin/settings', body: {'require_staff_approval': requireStaffApproval}),
+    );
   }
 
   static Future<Map<String, dynamic>> createAdminStaff({
@@ -551,6 +600,8 @@ class ApiService {
     String? fullName,
     String? phoneNumber,
     String? shiftStatus,
+    String? accountStatus,
+    String? assignedZone,
     double? salaryInr,
     String? privateNotes,
     bool? isActive,
@@ -560,6 +611,8 @@ class ApiService {
         if (fullName != null) 'full_name': fullName,
         if (phoneNumber != null) 'phone_number': phoneNumber,
         if (shiftStatus != null) 'shift_status': shiftStatus,
+        if (accountStatus != null) 'account_status': accountStatus,
+        if (assignedZone != null) 'assigned_zone': assignedZone,
         if (salaryInr != null) 'salary_inr': salaryInr,
         if (privateNotes != null) 'private_notes': privateNotes,
         if (isActive != null) 'is_active': isActive,

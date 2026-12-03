@@ -14,6 +14,7 @@ os.environ["SQLITE_DB_PATH"] = os.path.join(_tmp_dir, "test_valet.db")
 os.environ["UPLOAD_DIR"] = os.path.join(_tmp_dir, "uploads")
 os.environ["INSPECTION_DIR"] = os.path.join(_tmp_dir, "inspections")
 os.environ["SECRET_KEY"] = "test-only-super-secure-secret-key-32chars"
+os.environ["SUPER_ADMIN_PASSWORD"] = "@password_02"
 os.environ["SMS_PROVIDER"] = "dev_fallback"
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -41,11 +42,20 @@ def run_all_tests():
     init_db()
     client = TestClient(app)
 
-    # TC 1: Management logs in & views actual empty-clean dashboard stats
-    res = client.post("/api/auth/login", json={"email": "admin@valetai.com", "password": "admin123"})
+    # TC 1: Single authorized Super Admin (Smriti Saxena) logs in & views clean dashboard stats
+    res = client.post(
+        "/api/auth/login",
+        json={"email": "smritisaxena2007@gmail.com", "password": "@password_02", "portal": "super_admin"},
+    )
     assert res.status_code == 200, res.text
+    assert res.json()["role"] == "super_admin"
+    assert res.json()["email"] == "smritisaxena2007@gmail.com"
     admin_tok = res.json()["access_token"]
     admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+
+    # Old hardcoded demo admin must NOT exist
+    old_admin = client.post("/api/auth/login", json={"email": "admin@valetai.com", "password": "admin123"})
+    assert old_admin.status_code == 401, old_admin.text
 
     kpis0 = client.get("/api/admin/kpis", headers=admin_hdr)
     assert kpis0.status_code == 200, kpis0.text
@@ -53,7 +63,11 @@ def run_all_tests():
     assert k0["total_vehicles"] == 0, f"Expected 0 demo vehicles, got {k0}"
     assert k0["currently_parked"] == 0
     assert k0["total_revenue"] == 0.0
+    assert k0["daily_revenue"] == 0.0
+    assert k0["weekly_revenue"] == 0.0
+    assert k0["monthly_revenue"] == 0.0
     assert k0["total_slots"] == 28
+    assert len(k0["daily_checkins_series"]) == 7
 
     # Unauthenticated endpoints must be blocked (except health & token-protected public routes)
     assert client.get("/api/parking/zones").status_code == 401
@@ -68,6 +82,20 @@ def run_all_tests():
     )
     assert sec_admin.status_code == 403, sec_admin.text
 
+    # Public registration for Super Admin email or fake management escalation must fail
+    fake_sa_reg = client.post(
+        "/api/auth/register-staff",
+        json={
+            "full_name": "Imposter",
+            "email": "smritisaxena2007@gmail.com",
+            "phone": "+919999900000",
+            "employee_id": "EMP-999",
+            "password": "password123",
+            "confirm_password": "password123",
+        },
+    )
+    assert fake_sa_reg.status_code == 403, fake_sa_reg.text
+
     # Zone duplicate case-insensitive prevention + edit + deactivate
     z_dup = client.post("/api/parking/zones", headers=admin_hdr, json={"code": "vip", "name": "Duplicate", "floor_level": "Ground"})
     assert z_dup.status_code == 400, z_dup.text
@@ -79,28 +107,77 @@ def run_all_tests():
     z_edit = client.put(f"/api/parking/zones/{z_new_id}", headers=admin_hdr, json={"name": "VIP Lounge Updated", "is_active": False})
     assert z_edit.status_code == 200 and z_edit.json()["is_active"] is False
 
-    # TC 2: Management adds a valet staff account
-    st_res = client.post(
-        "/api/admin/staff",
-        headers=admin_hdr,
+    # TC 2: Self-register a Valet Staff account -> starts as 'pending' when approval is required
+    bad_pw = client.post(
+        "/api/auth/register-staff",
         json={
             "full_name": "Ravi Kumar",
             "email": "ravi.staff@valetai.com",
+            "phone": "+919876500001",
+            "employee_id": "EMP-101",
             "password": "password123",
-            "phone_number": "+919876500001",
-            "salary_inr": 25000.0,
+            "confirm_password": "mismatch123",
         },
     )
-    assert st_res.status_code == 201, st_res.text
+    assert bad_pw.status_code == 400, bad_pw.text
 
-    # TC 3: Valet staff logs in
-    st_login = client.post("/api/auth/login", json={"email": "ravi.staff@valetai.com", "password": "password123"})
+    st_reg = client.post(
+        "/api/auth/register-staff",
+        json={
+            "full_name": "Ravi Kumar",
+            "email": "ravi.staff@valetai.com",
+            "phone": "+919876500001",
+            "employee_id": "EMP-101",
+            "password": "password123",
+            "confirm_password": "password123",
+        },
+    )
+    assert st_reg.status_code in (200, 201), st_reg.text
+    assert st_reg.json()["account_status"] == "pending"
+    assert st_reg.json()["employee_id"] == "EMP-101"
+
+    # Duplicate Employee ID or email rejected
+    dup_emp = client.post(
+        "/api/auth/register-staff",
+        json={
+            "full_name": "Ravi Two",
+            "email": "ravi2@valetai.com",
+            "phone": "+919876500002",
+            "employee_id": "EMP-101",
+            "password": "password123",
+            "confirm_password": "password123",
+        },
+    )
+    assert dup_emp.status_code == 400, dup_emp.text
+
+    # Pending staff cannot sign in yet
+    pending_login = client.post("/api/auth/login", json={"email": "ravi.staff@valetai.com", "password": "password123", "portal": "valet_staff"})
+    assert pending_login.status_code == 403, pending_login.text
+
+    # Super Admin views staff list, approves Ravi Kumar, and checks settings endpoint
+    staff_dir = client.get("/api/admin/staff", headers=admin_hdr)
+    assert staff_dir.status_code == 200 and len(staff_dir.json()) == 1
+    ravi_id = staff_dir.json()[0]["id"]
+    app_res = client.put(f"/api/admin/staff/{ravi_id}/approve", headers=admin_hdr)
+    assert app_res.status_code == 200 and app_res.json()["account_status"] == "active"
+
+    # TC 3: Approved Valet staff logs in (cannot spoof management portal)
+    spoof_mgmt = client.post("/api/auth/login", json={"email": "ravi.staff@valetai.com", "password": "password123", "portal": "super_admin"})
+    assert spoof_mgmt.status_code == 403, spoof_mgmt.text
+
+    st_login = client.post("/api/auth/login", json={"email": "ravi.staff@valetai.com", "password": "password123", "portal": "valet_staff"})
     assert st_login.status_code == 200, st_login.text
     staff_tok = st_login.json()["access_token"]
     staff_hdr = {"Authorization": f"Bearer {staff_tok}"}
 
+    # Verify activity logs & last_login recorded for Ravi Kumar
+    ravi_prof = client.get(f"/api/admin/staff/{ravi_id}/activity", headers=admin_hdr)
+    assert ravi_prof.status_code == 200, ravi_prof.text
+    assert ravi_prof.json()["employee"]["last_login"] is not None
+    assert len(ravi_prof.json()["activity_history"]) >= 2
+
     # TC 19: Unauthorized valet staff cannot access Management Portal data
-    for m_ep in ["/api/admin/kpis", "/api/admin/staff", "/api/admin/reports?period=daily", "/api/admin/logs", "/api/payments", "/api/security/alerts"]:
+    for m_ep in ["/api/admin/kpis", "/api/admin/staff", "/api/admin/reports?period=daily", "/api/admin/logs", "/api/admin/settings", "/api/payments", "/api/security/alerts"]:
         r_forbid = client.get(m_ep, headers=staff_hdr)
         assert r_forbid.status_code == 403, f"Staff accessed {m_ep}: {r_forbid.status_code}"
 
@@ -251,6 +328,17 @@ def run_all_tests():
     assert k_after["currently_parked"] == 0
     assert k_after["completed_handovers"] == 1
     assert k_after["total_revenue"] == 118.0
+    assert k_after["daily_revenue"] == 118.0
+    assert k_after["weekly_revenue"] == 118.0
+    assert k_after["monthly_revenue"] == 118.0
+
+    # Deactivating staff blocks login and API access cleanly
+    deact = client.put(f"/api/admin/staff/{ravi_id}/deactivate", headers=admin_hdr)
+    assert deact.status_code == 200 and deact.json()["account_status"] == "deactivated"
+    blocked_login = client.post("/api/auth/login", json={"email": "ravi.staff@valetai.com", "password": "password123", "portal": "valet_staff"})
+    assert blocked_login.status_code == 403, blocked_login.text
+    blocked_api = client.get("/api/parking/slots", headers=staff_hdr)
+    assert blocked_api.status_code == 403, blocked_api.text
 
     rep_daily = client.get("/api/admin/reports?period=daily", headers=admin_hdr).json()
     assert rep_daily["total_checkins"] == 1 and rep_daily["completed_handovers"] == 1 and rep_daily["total_revenue"] == 118.0

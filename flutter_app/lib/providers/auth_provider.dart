@@ -8,12 +8,16 @@ class AuthUser {
   final String fullName;
   final String email;
   final String role;
+  final String accountStatus;
+  final String? employeeId;
 
   AuthUser({
     required this.userId,
     required this.fullName,
     required this.email,
     required this.role,
+    this.accountStatus = 'active',
+    this.employeeId,
   });
 
   factory AuthUser.fromJson(Map<String, dynamic> json) {
@@ -22,6 +26,8 @@ class AuthUser {
       fullName: json['full_name'] ?? '',
       email: json['email'] ?? '',
       role: json['role'] ?? 'valet_staff',
+      accountStatus: (json['account_status'] ?? 'active').toString(),
+      employeeId: json['employee_id']?.toString(),
     );
   }
 
@@ -30,6 +36,8 @@ class AuthUser {
         'full_name': fullName,
         'email': email,
         'role': role,
+        'account_status': accountStatus,
+        if (employeeId != null) 'employee_id': employeeId,
       };
 }
 
@@ -47,10 +55,13 @@ class AuthProvider extends ChangeNotifier {
   AuthUser? get user => _user;
   String? get token => _token;
   bool get isLoading => _isLoading;
+
+  static bool isAdminRole(String role) => role == 'super_admin' || role == 'admin';
+
   bool get isStaffOrAdmin =>
-      _user != null && (_user!.role == 'valet_staff' || _user!.role == 'admin');
+      _user != null && (_user!.role == 'valet_staff' || isAdminRole(_user!.role));
   bool get isAuthenticated => _token != null && isStaffOrAdmin;
-  bool get isAdmin => _user?.role == 'admin';
+  bool get isAdmin => _user != null && isAdminRole(_user!.role);
   bool get isStaff => _user?.role == 'valet_staff';
   bool get initialized => _initialized;
   bool get onboardingComplete => _onboardingComplete;
@@ -63,12 +74,11 @@ class AuthProvider extends ChangeNotifier {
     final savedUser = prefs.getString(_userKey);
     if (savedToken != null && savedUser != null) {
       final parsed = AuthUser.fromJson(jsonDecode(savedUser));
-      if (parsed.role == 'valet_staff' || parsed.role == 'admin') {
+      if (parsed.role == 'valet_staff' || isAdminRole(parsed.role)) {
         _token = savedToken;
         _user = parsed;
         ApiService.setToken(_token);
       } else {
-        // Clear any legacy customer session
         await prefs.remove(_tokenKey);
         await prefs.remove(_userKey);
       }
@@ -84,18 +94,45 @@ class AuthProvider extends ChangeNotifier {
     await prefs.setBool(_onboardingKey, true);
   }
 
-  Future<void> login(String email, String password) async {
+  Future<void> login(String email, String password, {String? portal}) async {
     _isLoading = true;
     notifyListeners();
     try {
-      final res = await ApiService.login(email, password);
+      final res = await ApiService.login(email, password, portal: portal);
       final role = (res['role'] ?? '').toString();
-      if (role != 'valet_staff' && role != 'admin') {
-        throw Exception(
-          'Access restricted to Valet Staff and Management accounts only.',
-        );
+      if (role != 'valet_staff' && !isAdminRole(role)) {
+        throw Exception('Access restricted to authorized Valet Staff and Super Admin.');
       }
       await _saveSession(res);
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<Map<String, dynamic>> registerValetStaff({
+    required String fullName,
+    required String email,
+    required String phone,
+    required String employeeId,
+    required String password,
+    required String confirmPassword,
+  }) async {
+    _isLoading = true;
+    notifyListeners();
+    try {
+      final res = await ApiService.registerStaff(
+        fullName: fullName,
+        email: email,
+        phone: phone,
+        employeeId: employeeId,
+        password: password,
+        confirmPassword: confirmPassword,
+      );
+      if (res['access_token'] != null && res['access_token'].toString().isNotEmpty) {
+        await _saveSession(res);
+      }
+      return res;
     } finally {
       _isLoading = false;
       notifyListeners();

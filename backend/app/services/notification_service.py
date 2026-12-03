@@ -18,10 +18,21 @@ class NotificationService:
         entity_type: Optional[str] = None,
         entity_id: Optional[int] = None,
         details: Optional[str] = None,
-        ip_address: Optional[str] = None
+        ip_address: Optional[str] = None,
+        employee_id: Optional[int] = None,
+        activity_type: Optional[str] = None,
     ) -> ActivityLog:
+        resolved_emp_id = employee_id
+        if resolved_emp_id is None and user_id is not None:
+            from app.models.models import ValetStaff
+            sp = db.query(ValetStaff).filter(ValetStaff.user_id == user_id).first()
+            if sp:
+                resolved_emp_id = sp.id
+
         log = ActivityLog(
             user_id=user_id,
+            employee_id=resolved_emp_id,
+            activity_type=activity_type or action,
             action=action,
             entity_type=entity_type,
             entity_id=entity_id,
@@ -74,7 +85,7 @@ class NotificationService:
         notifications: List[Dict[str, Any]] = []
 
         # Incoming & active pickup requests for staff and management
-        if user.role in ("valet_staff", "admin"):
+        if user.role in ("valet_staff", "admin", "super_admin"):
             pending_reqs = (
                 db.query(RetrievalRequest)
                 .filter(RetrievalRequest.status.in_(["queued", "locating", "assigned", "preparing", "fetching", "on_the_way", "ready"]))

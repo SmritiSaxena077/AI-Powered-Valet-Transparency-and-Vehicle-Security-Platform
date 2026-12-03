@@ -6,6 +6,7 @@ import 'package:ai_valet_app/providers/auth_provider.dart';
 import 'package:ai_valet_app/providers/theme_provider.dart';
 import 'package:ai_valet_app/screens/auth/login_screen.dart';
 import 'package:ai_valet_app/screens/staff/vehicle_registration_screen.dart';
+import 'package:ai_valet_app/widgets/dashboard_charts.dart';
 import 'package:ai_valet_app/widgets/vehicle_3d_viewer.dart';
 
 void main() {
@@ -22,7 +23,7 @@ void main() {
     expect(find.byType(MaterialApp), findsOneWidget);
   });
 
-  testWidgets('LoginScreen requires real credentials (no Quick Access, no Customer login)', (WidgetTester tester) async {
+  testWidgets('LoginScreen shows Quick Role Access without Customer login or hardcoded passwords', (WidgetTester tester) async {
     await tester.pumpWidget(
       MultiProvider(
         providers: [
@@ -33,12 +34,20 @@ void main() {
       ),
     );
 
-    expect(find.text('Operations Sign In'), findsOneWidget);
+    expect(find.text('Quick Role Access'), findsOneWidget);
+    expect(find.text('Valet Staff'), findsOneWidget);
+    expect(find.text('Management'), findsOneWidget);
     expect(find.text('Sign In'), findsOneWidget);
-    expect(find.text('Quick Role Access'), findsNothing);
-    expect(find.text('Debug Quick Role Access'), findsNothing);
+    expect(find.text('Register'), findsOneWidget);
     expect(find.text('Customer'), findsNothing);
-    expect(find.text('Register'), findsNothing);
+    expect(find.text('admin@valetai.com'), findsNothing);
+    expect(find.text('staff@valetai.com'), findsNothing);
+
+    // Tapping Register under Valet Staff reveals registration fields
+    await tester.tap(find.text('Register'));
+    await tester.pumpAndSettle();
+    expect(find.text('Valet Staff Registration'), findsOneWidget);
+    expect(find.textContaining('Employee ID'), findsOneWidget);
   });
 
   testWidgets('VehicleRegistrationScreen renders required fields and camera slots', (WidgetTester tester) async {
@@ -78,5 +87,23 @@ void main() {
     expect(find.text('Rear'), findsOneWidget);
     expect(find.text('Left'), findsOneWidget);
     expect(find.text('Right'), findsOneWidget);
+  });
+
+  testWidgets('SpotActivityAreaChart renders 7-day real series', (WidgetTester tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: SpotActivityAreaChart(
+            series: [
+              {'day': 'Mon', 'checkins': 1},
+              {'day': 'Tue', 'checkins': 3},
+            ],
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Check-In Activity (7 Days)'), findsOneWidget);
+    expect(find.text('Mon'), findsOneWidget);
+    expect(find.text('Tue'), findsOneWidget);
   });
 }

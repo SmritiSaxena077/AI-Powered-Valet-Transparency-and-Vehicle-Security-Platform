@@ -8,10 +8,11 @@ from sqlalchemy import func, or_
 from app.database.session import get_db
 from app.models.models import (
     User, Customer, Vehicle, ValetStaff, ParkingZone, ParkingSlot, ValetTicket,
-    DamageReport, SecurityAlert, RetrievalRequest, HandoverRecord, ActivityLog, Payment
+    DamageReport, SecurityAlert, RetrievalRequest, HandoverRecord, ActivityLog,
+    Payment, SecuritySetting
 )
 from app.schemas.schemas import (
-    DashboardKPIs, StaffOut, StaffCreateAdmin, StaffUpdateAdmin
+    DashboardKPIs, StaffCreateAdmin, StaffUpdateAdmin
 )
 from app.core.config import settings
 from app.core.security import require_roles, get_password_hash
@@ -19,7 +20,7 @@ from app.services.notification_service import NotificationService
 from app.services.supabase_auth_service import SupabaseAuthService
 from app.database.init_db import cleanup_demo_data
 
-router = APIRouter(prefix="/api/admin", tags=["Management Portal & Reports"])
+router = APIRouter(prefix="/api/admin", tags=["Super Admin Management Portal"])
 
 
 def _calc_paid_revenue(db: Session, start_utc: Optional[datetime] = None, end_utc: Optional[datetime] = None) -> float:
@@ -38,7 +39,6 @@ def _calc_paid_revenue(db: Session, start_utc: Optional[datetime] = None, end_ut
     paid_ticket_ids = {p.ticket_id for p in payments}
     total = sum(float(p.total_amount or 0.0) for p in payments)
 
-    # Legacy completed+paid tickets with no Payment row
     legacy_q = db.query(ValetTicket).filter(ValetTicket.payment_status == "paid")
     if paid_ticket_ids:
         legacy_q = legacy_q.filter(~ValetTicket.id.in_(paid_ticket_ids))
@@ -51,81 +51,6 @@ def _calc_paid_revenue(db: Session, start_utc: Optional[datetime] = None, end_ut
         total += float(t.fee or 0.0)
 
     return round(total, 2)
-
-
-@router.get("/kpis", response_model=DashboardKPIs)
-def get_admin_dashboard_kpis(
-    current_user: dict = Depends(require_roles(["admin"])),
-    db: Session = Depends(get_db)
-):
-    """Management-only: primary KPIs strictly calculated from real database records."""
-    total_customers = db.query(Customer).count()
-    total_vehicles = db.query(Vehicle).count()
-
-    active_staff = (
-        db.query(ValetStaff)
-        .join(User, ValetStaff.user_id == User.id)
-        .filter(User.is_active == True, ValetStaff.shift_status == "active")
-        .count()
-    )
-    total_staff = db.query(ValetStaff).count()
-
-    # Active zone filtering
-    active_slots_q = (
-        db.query(ParkingSlot)
-        .outerjoin(ParkingZone, ParkingSlot.zone_id == ParkingZone.id)
-        .filter(or_(ParkingSlot.zone_id == None, ParkingZone.is_active == True))
-    )
-    total_slots = active_slots_q.count()
-    occupied_slots = active_slots_q.filter(ParkingSlot.status == "occupied").count()
-    maintenance_slots = active_slots_q.filter(ParkingSlot.status == "maintenance").count()
-    active_total_slots = max(0, total_slots - maintenance_slots)
-    available_slots = max(0, active_total_slots - occupied_slots)
-    occupancy_rate = round((occupied_slots / active_total_slots * 100), 1) if active_total_slots > 0 else 0.0
-
-    currently_parked = db.query(ValetTicket).filter(
-        ValetTicket.status.in_(["checked_in", "parked", "retrieval_requested", "in_retrieval", "ready_for_pickup"])
-    ).count()
-
-    pending_pickup_requests = db.query(RetrievalRequest).filter(
-        RetrievalRequest.status.in_(["queued", "locating", "assigned", "preparing", "fetching", "on_the_way", "ready"])
-    ).count()
-
-    completed_handovers = db.query(HandoverRecord).count()
-    total_revenue = _calc_paid_revenue(db)
-
-    avg_stay = db.query(func.avg(HandoverRecord.total_duration_minutes)).filter(
-        HandoverRecord.total_duration_minutes != None
-    ).scalar() or 0.0
-
-    avg_retrieval = db.query(func.avg(RetrievalRequest.actual_retrieval_mins)).filter(
-        RetrievalRequest.status == "delivered",
-        RetrievalRequest.actual_retrieval_mins != None,
-    ).scalar() or 0.0
-
-    active_alerts = db.query(SecurityAlert).filter(SecurityAlert.status != "resolved").count()
-    new_damages = db.query(DamageReport).filter(DamageReport.is_new_damage == True).count()
-
-    return DashboardKPIs(
-        total_customers=total_customers,
-        total_vehicles=total_vehicles,
-        currently_parked=currently_parked,
-        available_slots=available_slots,
-        occupied_slots=occupied_slots,
-        maintenance_slots=maintenance_slots,
-        total_slots=total_slots,
-        active_total_slots=active_total_slots,
-        occupancy_rate=occupancy_rate,
-        pending_pickup_requests=pending_pickup_requests,
-        completed_handovers=completed_handovers,
-        total_revenue=total_revenue,
-        avg_stay_duration_mins=round(float(avg_stay), 1),
-        avg_retrieval_time_mins=round(float(avg_retrieval), 1),
-        active_alerts=active_alerts,
-        total_staff=total_staff,
-        active_staff=active_staff,
-        new_damages_count=new_damages,
-    )
 
 
 def _compute_calendar_window(period: str, date_str: Optional[str], tz_offset_minutes: int):
@@ -159,18 +84,136 @@ def _compute_calendar_window(period: str, date_str: Optional[str], tz_offset_min
     return start_utc_naive, end_utc_naive, label, target_date.isoformat()
 
 
+@router.get("/kpis", response_model=DashboardKPIs)
+def get_admin_dashboard_kpis(
+    current_user: dict = Depends(require_roles(["super_admin"])),
+    db: Session = Depends(get_db)
+):
+    """Super Admin only: primary KPIs, period revenues, and 7-day chart series from real database records."""
+    total_customers = db.query(Customer).count()
+    total_vehicles = db.query(Vehicle).count()
+
+    staff_rows = db.query(ValetStaff).all()
+    total_staff = len(staff_rows)
+    active_staff = 0
+    pending_approvals = 0
+    for sp in staff_rows:
+        st = (sp.user.account_status if sp.user and sp.user.account_status else sp.account_status or "active").lower()
+        if st == "pending":
+            pending_approvals += 1
+        elif st == "active" and (sp.user is None or sp.user.is_active):
+            active_staff += 1
+
+    active_slots_q = (
+        db.query(ParkingSlot)
+        .outerjoin(ParkingZone, ParkingSlot.zone_id == ParkingZone.id)
+        .filter(or_(ParkingSlot.zone_id == None, ParkingZone.is_active == True))
+    )
+    all_active_slots = active_slots_q.order_by(ParkingSlot.section.asc(), ParkingSlot.slot_number.asc()).all()
+    total_slots = len(all_active_slots)
+    occupied_slots = len([s for s in all_active_slots if s.status == "occupied"])
+    maintenance_slots = len([s for s in all_active_slots if s.status == "maintenance"])
+    active_total_slots = max(0, total_slots - maintenance_slots)
+    available_slots = max(0, active_total_slots - occupied_slots)
+    occupancy_rate = round((occupied_slots / active_total_slots * 100), 1) if active_total_slots > 0 else 0.0
+
+    currently_parked = db.query(ValetTicket).filter(
+        ValetTicket.status.in_(["checked_in", "parked", "retrieval_requested", "in_retrieval", "ready_for_pickup"])
+    ).count()
+
+    pending_pickup_requests = db.query(RetrievalRequest).filter(
+        RetrievalRequest.status.in_(["queued", "locating", "assigned", "preparing", "fetching", "on_the_way", "ready"])
+    ).count()
+
+    completed_handovers = db.query(HandoverRecord).count()
+    total_revenue = _calc_paid_revenue(db)
+
+    d_start, d_end, _, _ = _compute_calendar_window("daily", None, settings.FACILITY_TZ_OFFSET_MINUTES)
+    w_start, w_end, _, _ = _compute_calendar_window("weekly", None, settings.FACILITY_TZ_OFFSET_MINUTES)
+    m_start, m_end, _, _ = _compute_calendar_window("monthly", None, settings.FACILITY_TZ_OFFSET_MINUTES)
+
+    daily_revenue = _calc_paid_revenue(db, d_start, d_end)
+    weekly_revenue = _calc_paid_revenue(db, w_start, w_end)
+    monthly_revenue = _calc_paid_revenue(db, m_start, m_end)
+
+    avg_stay = db.query(func.avg(HandoverRecord.total_duration_minutes)).filter(
+        HandoverRecord.total_duration_minutes != None
+    ).scalar() or 0.0
+
+    avg_retrieval = db.query(func.avg(RetrievalRequest.actual_retrieval_mins)).filter(
+        RetrievalRequest.status == "delivered",
+        RetrievalRequest.actual_retrieval_mins != None,
+    ).scalar() or 0.0
+
+    active_alerts = db.query(SecurityAlert).filter(SecurityAlert.status != "resolved").count()
+    new_damages = db.query(DamageReport).filter(DamageReport.is_new_damage == True).count()
+
+    # Real 7-day operational chart series from Supabase records
+    tz = timezone(timedelta(minutes=settings.FACILITY_TZ_OFFSET_MINUTES))
+    today_local = datetime.now(tz).date()
+    series = []
+    for offset in range(6, -1, -1):
+        day_d = today_local - timedelta(days=offset)
+        day_start, day_end, _, _ = _compute_calendar_window("daily", day_d.isoformat(), settings.FACILITY_TZ_OFFSET_MINUTES)
+        day_checkins = db.query(ValetTicket).filter(
+            func.coalesce(ValetTicket.check_in_time, ValetTicket.created_at) >= day_start,
+            func.coalesce(ValetTicket.check_in_time, ValetTicket.created_at) < day_end,
+        ).count()
+        day_rev = _calc_paid_revenue(db, day_start, day_end)
+        series.append({
+            "date": day_d.isoformat(),
+            "day": day_d.strftime("%a"),
+            "checkins": day_checkins,
+            "revenue": day_rev,
+        })
+
+    slot_preview = [
+        {
+            "id": s.id,
+            "slot_number": s.slot_number,
+            "section": s.section,
+            "status": s.status,
+        }
+        for s in all_active_slots[:24]
+    ]
+
+    return DashboardKPIs(
+        total_customers=total_customers,
+        total_vehicles=total_vehicles,
+        currently_parked=currently_parked,
+        available_slots=available_slots,
+        occupied_slots=occupied_slots,
+        maintenance_slots=maintenance_slots,
+        total_slots=total_slots,
+        active_total_slots=active_total_slots,
+        occupancy_rate=occupancy_rate,
+        pending_pickup_requests=pending_pickup_requests,
+        completed_handovers=completed_handovers,
+        total_revenue=total_revenue,
+        daily_revenue=daily_revenue,
+        weekly_revenue=weekly_revenue,
+        monthly_revenue=monthly_revenue,
+        avg_stay_duration_mins=round(float(avg_stay), 1),
+        avg_retrieval_time_mins=round(float(avg_retrieval), 1),
+        active_alerts=active_alerts,
+        total_staff=total_staff,
+        active_staff=active_staff,
+        pending_approvals=pending_approvals,
+        new_damages_count=new_damages,
+        daily_checkins_series=series,
+        slot_map_preview=slot_preview,
+    )
+
+
 @router.get("/reports")
 def get_management_reports(
     period: str = Query("daily", pattern="^(daily|weekly|monthly)$"),
     date_str: Optional[str] = Query(None, description="Calendar reference YYYY-MM-DD"),
     tz_offset_minutes: int = Query(settings.FACILITY_TZ_OFFSET_MINUTES),
-    current_user: dict = Depends(require_roles(["admin"])),
+    current_user: dict = Depends(require_roles(["super_admin"])),
     db: Session = Depends(get_db)
 ):
-    """
-    Management-only: calendar-accurate Daily, Weekly, and Monthly valet reports
-    using facility timezone boundaries and verified payment receipts.
-    """
+    """Super Admin only: calendar-accurate Daily, Weekly, and Monthly valet reports."""
     start_utc, end_utc, label, resolved_date = _compute_calendar_window(period, date_str, tz_offset_minutes)
 
     tickets_in_period = (
@@ -220,7 +263,6 @@ def get_management_reports(
             1,
         )
 
-    # Zone occupancy across active zones
     zones = db.query(ParkingZone).order_by(ParkingZone.code).all()
     zone_summary = []
     for z in zones:
@@ -240,7 +282,6 @@ def get_management_reports(
             "maintenance": maint_cnt,
         })
 
-    # Staff activity within period
     staff_members = db.query(ValetStaff).order_by(ValetStaff.id.asc()).all()
     staff_activity = []
     for sp in staff_members:
@@ -251,6 +292,7 @@ def get_management_reports(
             "employee_code": sp.employee_code,
             "full_name": sp.user.full_name if sp.user else sp.employee_code,
             "shift_status": sp.shift_status,
+            "account_status": (sp.user.account_status if sp.user else sp.account_status) or "active",
             "checkins_handled": checkins_by_staff,
             "handovers_completed": handovers_by_staff,
         })
@@ -258,6 +300,7 @@ def get_management_reports(
     recent_handovers = []
     for h in handovers_in_period[:25]:
         v = db.query(Vehicle).filter(Vehicle.id == h.vehicle_id).first()
+        emp = db.query(ValetStaff).filter(ValetStaff.id == h.staff_id).first() if h.staff_id else None
         recent_handovers.append({
             "id": h.id,
             "ticket_id": h.ticket_id,
@@ -268,6 +311,7 @@ def get_management_reports(
             "verification_method": h.verification_method,
             "duration_minutes": h.total_duration_minutes,
             "handover_time": h.handover_time.isoformat() if h.handover_time else None,
+            "handled_by": emp.user.full_name if (emp and emp.user) else (emp.employee_code if emp else "—"),
         })
 
     return {
@@ -288,25 +332,173 @@ def get_management_reports(
     }
 
 
-@router.get("/staff", response_model=List[StaffOut])
+def _serialize_staff_detail(sp: ValetStaff, db: Session) -> dict:
+    u = sp.user
+    acct_st = (u.account_status if u and u.account_status else sp.account_status or ("active" if (not u or u.is_active) else "deactivated"))
+    total_checkins = db.query(ValetTicket).filter(ValetTicket.staff_id == sp.id).count()
+    total_handovers = db.query(HandoverRecord).filter(HandoverRecord.staff_id == sp.id).count()
+    latest_act = (
+        db.query(ActivityLog)
+        .filter(or_(ActivityLog.employee_id == sp.id, ActivityLog.user_id == sp.user_id))
+        .order_by(ActivityLog.created_at.desc())
+        .first()
+    )
+    return {
+        "id": sp.id,
+        "user_id": sp.user_id,
+        "employee_code": sp.employee_code,
+        "employee_id": sp.employee_code,
+        "full_name": u.full_name if u else sp.employee_code,
+        "email": u.email if u else "",
+        "phone_number": sp.phone_number or (u.phone if u else None),
+        "account_status": acct_st,
+        "is_active": bool(u.is_active) if u else (acct_st == "active"),
+        "assigned_zone": sp.assigned_zone,
+        "shift_status": sp.shift_status,
+        "department": sp.department or "Valet Operations",
+        "salary_inr": sp.salary_inr,
+        "private_notes": sp.private_notes,
+        "registration_date": (u.created_at or sp.created_at).isoformat() if (u or sp.created_at) else None,
+        "last_login": u.last_login.isoformat() if (u and u.last_login) else None,
+        "last_active_at": u.last_active_at.isoformat() if (u and u.last_active_at) else None,
+        "total_checkins": total_checkins,
+        "total_handovers": total_handovers,
+        "total_retrievals": total_handovers,
+        "rating": sp.rating,
+        "current_activity": latest_act.details if latest_act else "No operations recorded yet",
+        "current_activity_type": latest_act.activity_type or latest_act.action if latest_act else None,
+        "current_activity_at": latest_act.created_at.isoformat() if (latest_act and latest_act.created_at) else None,
+        "user": {
+            "id": u.id,
+            "email": u.email,
+            "full_name": u.full_name,
+            "phone": u.phone,
+            "role": u.role,
+            "account_status": acct_st,
+            "is_active": u.is_active,
+            "last_login": u.last_login.isoformat() if u.last_login else None,
+            "last_active_at": u.last_active_at.isoformat() if u.last_active_at else None,
+            "created_at": u.created_at.isoformat() if u.created_at else None,
+        } if u else None,
+    }
+
+
+@router.get("/staff")
 def get_valet_staff_directory(
-    current_user: dict = Depends(require_roles(["admin"])),
+    search: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None),
+    current_user: dict = Depends(require_roles(["super_admin"])),
     db: Session = Depends(get_db)
 ):
-    """Management-only: view all valet staff members including private compensation/notes."""
-    return db.query(ValetStaff).order_by(ValetStaff.id.asc()).all()
+    """Super Admin only: Centralized Valet Staff Management directory with live metrics & activity."""
+    query = db.query(ValetStaff).outerjoin(User, ValetStaff.user_id == User.id)
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                ValetStaff.employee_code.ilike(q),
+                User.full_name.ilike(q),
+                User.email.ilike(q),
+                User.phone.ilike(q),
+            )
+        )
+    if status_filter and status_filter.strip() and status_filter != "all":
+        query = query.filter(ValetStaff.account_status == status_filter.strip().lower())
+
+    rows = query.order_by(ValetStaff.id.desc()).all()
+    return [_serialize_staff_detail(sp, db) for sp in rows]
 
 
-@router.post("/staff", response_model=StaffOut, status_code=status.HTTP_201_CREATED)
+@router.get("/staff/{staff_id}/activity")
+def get_staff_activity_profile(
+    staff_id: int,
+    current_user: dict = Depends(require_roles(["super_admin"])),
+    db: Session = Depends(get_db)
+):
+    """Super Admin only: view individual employee profile, login history, registered vehicles, and handovers."""
+    sp = db.query(ValetStaff).filter(ValetStaff.id == staff_id).first()
+    if not sp:
+        raise HTTPException(status_code=404, detail="Valet employee record not found.")
+
+    profile = _serialize_staff_detail(sp, db)
+    logs = (
+        db.query(ActivityLog)
+        .filter(or_(ActivityLog.employee_id == sp.id, ActivityLog.user_id == sp.user_id))
+        .order_by(ActivityLog.created_at.desc())
+        .limit(80)
+        .all()
+    )
+    tickets = (
+        db.query(ValetTicket)
+        .filter(ValetTicket.staff_id == sp.id)
+        .order_by(ValetTicket.created_at.desc())
+        .limit(40)
+        .all()
+    )
+    handovers = (
+        db.query(HandoverRecord)
+        .filter(HandoverRecord.staff_id == sp.id)
+        .order_by(HandoverRecord.handover_time.desc())
+        .limit(40)
+        .all()
+    )
+
+    return {
+        "employee": profile,
+        "activity_history": [
+            {
+                "id": l.id,
+                "activity_type": l.activity_type or l.action,
+                "action": l.action,
+                "details": l.details,
+                "ip_address": l.ip_address,
+                "timestamp": l.created_at.isoformat() if l.created_at else None,
+            }
+            for l in logs
+        ],
+        "registered_vehicles": [
+            {
+                "ticket_id": t.id,
+                "ticket_uuid": t.ticket_uuid,
+                "license_plate": t.vehicle.license_plate if t.vehicle else "—",
+                "vehicle": f"{t.vehicle.make} {t.vehicle.model}" if t.vehicle else "—",
+                "customer_name": t.customer_name,
+                "slot_number": t.parking_slot.slot_number if t.parking_slot else "—",
+                "status": t.status,
+                "check_in_time": t.check_in_time.isoformat() if t.check_in_time else None,
+            }
+            for t in tickets
+        ],
+        "completed_handovers": [
+            {
+                "handover_id": h.id,
+                "ticket_id": h.ticket_id,
+                "customer_name": h.customer_name,
+                "released_slot": h.released_slot_number,
+                "verification_method": h.verification_method,
+                "handover_time": h.handover_time.isoformat() if h.handover_time else None,
+            }
+            for h in handovers
+        ],
+    }
+
+
+@router.post("/staff", status_code=status.HTTP_201_CREATED)
 def create_valet_staff(
     payload: StaffCreateAdmin,
-    current_user: dict = Depends(require_roles(["admin"])),
+    current_user: dict = Depends(require_roles(["super_admin"])),
     db: Session = Depends(get_db)
 ):
-    """Management-only: onboard a new valet staff account."""
+    """Super Admin only: directly onboard & activate a new valet staff account."""
     email = payload.email.lower().strip()
+    if email == settings.SUPER_ADMIN_EMAIL.strip().lower():
+        raise HTTPException(status_code=400, detail="Cannot create a staff profile for the Super Admin email.")
     if db.query(User).filter(func.lower(User.email) == email).first():
         raise HTTPException(status_code=400, detail="An account with this email already exists.")
+
+    code = (payload.employee_code or "").strip().upper()
+    if code and db.query(ValetStaff).filter(func.lower(ValetStaff.employee_code) == code.lower()).first():
+        raise HTTPException(status_code=400, detail=f"Employee ID '{code}' already exists.")
 
     SupabaseAuthService.provision_supabase_user(
         email=email,
@@ -323,20 +515,21 @@ def create_valet_staff(
         phone=payload.phone_number,
         role="valet_staff",
         is_super_admin=False,
+        account_status="active",
         is_active=True,
     )
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
 
-    code = (payload.employee_code or f"VALET-{new_user.id:03d}").strip().upper()
-    if db.query(ValetStaff).filter(func.lower(ValetStaff.employee_code) == code.lower()).first():
-        code = f"VALET-{new_user.id:04d}"
+    if not code:
+        code = f"EMP-{new_user.id:03d}"
 
     staff_profile = ValetStaff(
         user_id=new_user.id,
         employee_code=code,
         phone_number=payload.phone_number,
+        account_status="active",
         shift_status=payload.shift_status or "active",
         department=payload.department or "Valet Operations",
         salary_inr=payload.salary_inr,
@@ -351,22 +544,86 @@ def create_valet_staff(
     NotificationService.log_activity(
         db,
         action="STAFF_ONBOARDED",
+        activity_type="MANAGEMENT_STAFF_CREATED",
         user_id=int(current_user["sub"]),
+        employee_id=staff_profile.id,
         entity_type="valet_staff",
         entity_id=staff_profile.id,
-        details=f"Added valet staff {new_user.full_name} ({code}).",
+        details=f"Super Admin onboarded valet staff {new_user.full_name} ({code}).",
     )
-    return staff_profile
+    return _serialize_staff_detail(staff_profile, db)
 
 
-@router.put("/staff/{staff_id}", response_model=StaffOut)
+@router.put("/staff/{staff_id}/approve")
+def approve_valet_staff(
+    staff_id: int,
+    current_user: dict = Depends(require_roles(["super_admin"])),
+    db: Session = Depends(get_db)
+):
+    """Super Admin only: approve a pending valet employee account."""
+    staff = db.query(ValetStaff).filter(ValetStaff.id == staff_id).first()
+    if not staff:
+        raise HTTPException(status_code=404, detail="Staff record not found.")
+    staff.account_status = "active"
+    if staff.user:
+        staff.user.account_status = "active"
+        staff.user.is_active = True
+    db.commit()
+    db.refresh(staff)
+
+    NotificationService.log_activity(
+        db,
+        action="STAFF_APPROVED",
+        activity_type="APPROVAL",
+        user_id=int(current_user["sub"]),
+        employee_id=staff.id,
+        entity_type="valet_staff",
+        entity_id=staff.id,
+        details=f"Approved Valet Staff {staff.user.full_name if staff.user else staff.employee_code} ({staff.employee_code}).",
+    )
+    return _serialize_staff_detail(staff, db)
+
+
+@router.put("/staff/{staff_id}/deactivate")
+def deactivate_valet_staff(
+    staff_id: int,
+    current_user: dict = Depends(require_roles(["super_admin"])),
+    db: Session = Depends(get_db)
+):
+    """Super Admin only: deactivate a valet employee account."""
+    staff = db.query(ValetStaff).filter(ValetStaff.id == staff_id).first()
+    if not staff:
+        raise HTTPException(status_code=404, detail="Staff record not found.")
+    if staff.user and staff.user.role in ("admin", "super_admin"):
+        raise HTTPException(status_code=400, detail="Cannot deactivate the Super Admin.")
+    staff.account_status = "deactivated"
+    if staff.user:
+        staff.user.account_status = "deactivated"
+        staff.user.is_active = False
+    db.commit()
+    db.refresh(staff)
+
+    NotificationService.log_activity(
+        db,
+        action="STAFF_DEACTIVATED",
+        activity_type="DEACTIVATION",
+        user_id=int(current_user["sub"]),
+        employee_id=staff.id,
+        entity_type="valet_staff",
+        entity_id=staff.id,
+        details=f"Deactivated Valet Staff {staff.user.full_name if staff.user else staff.employee_code} ({staff.employee_code}).",
+    )
+    return _serialize_staff_detail(staff, db)
+
+
+@router.put("/staff/{staff_id}")
 def update_valet_staff(
     staff_id: int,
     payload: StaffUpdateAdmin,
-    current_user: dict = Depends(require_roles(["admin"])),
+    current_user: dict = Depends(require_roles(["super_admin"])),
     db: Session = Depends(get_db)
 ):
-    """Management-only: update valet staff profile, shift, salary/notes, or active status."""
+    """Super Admin only: update valet staff profile, shift, zone assignment, approval status, or compensation."""
     staff = db.query(ValetStaff).filter(ValetStaff.id == staff_id).first()
     if not staff:
         raise HTTPException(status_code=404, detail="Staff record not found.")
@@ -375,6 +632,8 @@ def update_valet_staff(
         staff.user.full_name = payload.full_name.strip()
     if payload.shift_status is not None:
         staff.shift_status = payload.shift_status
+    if payload.assigned_zone is not None:
+        staff.assigned_zone = payload.assigned_zone.strip().upper() or None
     if payload.phone_number is not None:
         staff.phone_number = payload.phone_number
         if staff.user:
@@ -385,45 +644,59 @@ def update_valet_staff(
         staff.salary_inr = payload.salary_inr
     if payload.private_notes is not None:
         staff.private_notes = payload.private_notes
-    if payload.is_active is not None and staff.user:
-        if staff.user.role == "admin":
+
+    if payload.account_status is not None:
+        st = payload.account_status.strip().lower()
+        if st not in ("pending", "active", "deactivated"):
+            raise HTTPException(status_code=400, detail="Invalid account_status.")
+        staff.account_status = st
+        if staff.user:
+            staff.user.account_status = st
+            staff.user.is_active = (st == "active")
+    elif payload.is_active is not None and staff.user:
+        if staff.user.role in ("admin", "super_admin"):
             raise HTTPException(status_code=400, detail="Cannot deactivate the Super Admin account.")
         staff.user.is_active = payload.is_active
+        staff.user.account_status = "active" if payload.is_active else "deactivated"
+        staff.account_status = staff.user.account_status
 
     db.commit()
     db.refresh(staff)
     NotificationService.log_activity(
         db,
         action="STAFF_UPDATED",
+        activity_type="STAFF_UPDATE",
         user_id=int(current_user["sub"]),
+        employee_id=staff.id,
         entity_type="valet_staff",
         entity_id=staff.id,
-        details=f"Updated staff {staff.employee_code} (active={staff.user.is_active if staff.user else True}, shift={staff.shift_status}).",
+        details=f"Updated {staff.employee_code} (status={staff.account_status}, shift={staff.shift_status}, zone={staff.assigned_zone}).",
     )
-    return staff
+    return _serialize_staff_detail(staff, db)
 
 
 @router.delete("/staff/{staff_id}")
 def delete_valet_staff(
     staff_id: int,
-    current_user: dict = Depends(require_roles(["admin"])),
+    current_user: dict = Depends(require_roles(["super_admin"])),
     db: Session = Depends(get_db)
 ):
-    """Management-only: safely remove a valet staff account while preserving historical tickets."""
+    """Super Admin only: safely remove a valet staff account while preserving historical vehicle records."""
     staff = db.query(ValetStaff).filter(ValetStaff.id == staff_id).first()
     if not staff:
         raise HTTPException(status_code=404, detail="Staff record not found.")
     user = staff.user
-    if user and user.role == "admin":
+    if user and user.role in ("admin", "super_admin"):
         raise HTTPException(status_code=400, detail="Cannot remove the Super Admin account.")
 
-    # Detach historical operational references cleanly before removal
     for t in db.query(ValetTicket).filter(ValetTicket.staff_id == staff.id).all():
         t.staff_id = None
     for rr in db.query(RetrievalRequest).filter(RetrievalRequest.assigned_staff_id == staff.id).all():
         rr.assigned_staff_id = None
     for hr in db.query(HandoverRecord).filter(HandoverRecord.staff_id == staff.id).all():
         hr.staff_id = None
+    for al in db.query(ActivityLog).filter(ActivityLog.employee_id == staff.id).all():
+        al.employee_id = None
     db.commit()
 
     code = staff.employee_code
@@ -436,6 +709,7 @@ def delete_valet_staff(
     NotificationService.log_activity(
         db,
         action="STAFF_REMOVED",
+        activity_type="STAFF_REMOVED",
         user_id=int(current_user["sub"]),
         entity_type="valet_staff",
         entity_id=staff_id,
@@ -444,12 +718,52 @@ def delete_valet_staff(
     return {"message": f"Staff member {name} ({code}) removed cleanly."}
 
 
-@router.post("/cleanup-demo")
-def trigger_demo_cleanup(
-    current_user: dict = Depends(require_roles(["admin"])),
+@router.get("/settings")
+def get_management_settings(
+    current_user: dict = Depends(require_roles(["super_admin"])),
     db: Session = Depends(get_db)
 ):
-    """Management-only: archives & removes any remaining demo/orphan records safely."""
+    """Super Admin only: retrieve staff approval policy & security settings."""
+    cfg = db.query(SecuritySetting).first()
+    return {
+        "require_staff_approval": cfg.require_staff_approval if (cfg and cfg.require_staff_approval is not None) else settings.STAFF_APPROVAL_REQUIRED,
+        "super_admin_email": settings.SUPER_ADMIN_EMAIL,
+        "super_admin_name": settings.SUPER_ADMIN_NAME,
+    }
+
+
+@router.put("/settings")
+def update_management_settings(
+    payload: dict,
+    current_user: dict = Depends(require_roles(["super_admin"])),
+    db: Session = Depends(get_db)
+):
+    """Super Admin only: toggle staff approval policy."""
+    cfg = db.query(SecuritySetting).first()
+    if not cfg:
+        cfg = SecuritySetting(require_staff_approval=bool(payload.get("require_staff_approval", True)))
+        db.add(cfg)
+    elif "require_staff_approval" in payload:
+        cfg.require_staff_approval = bool(payload["require_staff_approval"])
+    db.commit()
+    db.refresh(cfg)
+
+    NotificationService.log_activity(
+        db,
+        action="MANAGEMENT_POLICY_UPDATED",
+        activity_type="POLICY_CHANGE",
+        user_id=int(current_user["sub"]),
+        details=f"Set require_staff_approval={cfg.require_staff_approval}",
+    )
+    return {"require_staff_approval": cfg.require_staff_approval}
+
+
+@router.post("/cleanup-demo")
+def trigger_demo_cleanup(
+    current_user: dict = Depends(require_roles(["super_admin"])),
+    db: Session = Depends(get_db)
+):
+    """Super Admin only: archives & removes any remaining demo/orphan records safely."""
     res = cleanup_demo_data(db, force=True)
     return {"message": "Demo data archived and cleaned cleanly.", "summary": res}
 
@@ -457,10 +771,10 @@ def trigger_demo_cleanup(
 @router.get("/history")
 def get_admin_vehicle_history(
     search: Optional[str] = Query(None),
-    current_user: dict = Depends(require_roles(["admin"])),
+    current_user: dict = Depends(require_roles(["super_admin"])),
     db: Session = Depends(get_db)
 ):
-    """Management-only: search vehicles and inspect full parking & handover history."""
+    """Super Admin only: search vehicles and inspect full parking history with staff attribution."""
     query = db.query(ValetTicket).outerjoin(Vehicle, ValetTicket.vehicle_id == Vehicle.id)
     if search and search.strip():
         q = f"%{search.strip()}%"
@@ -480,6 +794,8 @@ def get_admin_vehicle_history(
         v = t.vehicle
         s = t.parking_slot
         h = t.handover_record
+        reg_staff = t.staff
+        ho_staff = db.query(ValetStaff).filter(ValetStaff.id == h.staff_id).first() if (h and h.staff_id) else None
         results.append({
             "ticket_id": t.id,
             "ticket_uuid": t.ticket_uuid,
@@ -499,6 +815,9 @@ def get_admin_vehicle_history(
             "check_out_time": t.check_out_time.isoformat() if t.check_out_time else None,
             "photos_count": len(t.images or []),
             "fee": t.fee,
+            "registered_by_staff": (reg_staff.user.full_name if reg_staff.user else reg_staff.employee_code) if reg_staff else "—",
+            "registered_by_code": reg_staff.employee_code if reg_staff else "—",
+            "handed_over_by_staff": (ho_staff.user.full_name if ho_staff.user else ho_staff.employee_code) if ho_staff else "—",
         })
     return results
 
@@ -506,15 +825,17 @@ def get_admin_vehicle_history(
 @router.get("/logs")
 def get_system_audit_logs(
     limit: int = 80,
-    current_user: dict = Depends(require_roles(["admin"])),
+    current_user: dict = Depends(require_roles(["super_admin"])),
     db: Session = Depends(get_db)
 ):
-    """Audit logs for management accountability."""
+    """Audit logs for Super Admin accountability."""
     logs = db.query(ActivityLog).order_by(ActivityLog.created_at.desc()).limit(limit).all()
     return [
         {
             "id": l.id,
             "action": l.action,
+            "activity_type": l.activity_type or l.action,
+            "employee_id": l.employee_id,
             "entity_type": l.entity_type,
             "entity_id": l.entity_id,
             "details": l.details,

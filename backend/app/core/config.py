@@ -85,7 +85,9 @@ class Settings(BaseSettings):
     GPS_MAX_ACCEPTABLE_ACCURACY_METERS: float = float(os.getenv("GPS_MAX_ACCEPTABLE_ACCURACY_METERS", 40.0))
 
     # Governance, Localization & Billing
-    SUPER_ADMIN_EMAIL: str = os.getenv("SUPER_ADMIN_EMAIL", "admin@valetai.com")
+    SUPER_ADMIN_EMAIL: str = os.getenv("SUPER_ADMIN_EMAIL", "smritisaxena2007@gmail.com")
+    SUPER_ADMIN_NAME: str = os.getenv("SUPER_ADMIN_NAME", "Smriti Saxena")
+    STAFF_APPROVAL_REQUIRED: bool = os.getenv("STAFF_APPROVAL_REQUIRED", "true").lower() in ("true", "1", "yes")
     COMPANY_NAME: str = os.getenv("COMPANY_NAME", "AI Valet Pro")
     VALET_SUPPORT_PHONE: str = os.getenv("VALET_SUPPORT_PHONE", "+91 98765 00000")
     FACILITY_TZ_OFFSET_MINUTES: int = int(os.getenv("FACILITY_TZ_OFFSET_MINUTES", 330))

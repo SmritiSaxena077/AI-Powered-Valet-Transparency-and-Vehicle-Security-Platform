@@ -15,12 +15,22 @@ class RegisterRequest(BaseModel):
     password: str = Field(..., min_length=6)
     full_name: str = Field(..., min_length=2)
     phone: Optional[str] = None
-    role: Optional[str] = "valet_staff"  # valet_staff, admin
+    role: Optional[str] = "valet_staff"
+
+
+class StaffSelfRegisterRequest(BaseModel):
+    full_name: str = Field(..., min_length=2)
+    email: EmailStr
+    phone: str = Field(..., min_length=6)
+    employee_id: str = Field(..., min_length=2, max_length=40)
+    password: str = Field(..., min_length=6)
+    confirm_password: str = Field(..., min_length=6)
 
 
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+    portal: Optional[str] = None  # 'valet_staff' or 'super_admin'
 
 
 class TokenResponse(BaseModel):
@@ -30,6 +40,8 @@ class TokenResponse(BaseModel):
     user_id: int
     full_name: str
     email: str
+    account_status: str = "active"
+    employee_id: Optional[str] = None
 
 
 class UserOut(BaseModel):
@@ -38,7 +50,11 @@ class UserOut(BaseModel):
     full_name: str
     phone: Optional[str]
     role: str
+    is_super_admin: bool = False
+    account_status: str = "active"
     is_active: bool
+    last_login: Optional[datetime] = None
+    last_active_at: Optional[datetime] = None
     created_at: datetime
 
     class Config:
@@ -112,6 +128,8 @@ class StaffCreateAdmin(BaseModel):
 class StaffUpdateAdmin(BaseModel):
     full_name: Optional[str] = None
     shift_status: Optional[str] = None
+    account_status: Optional[str] = None
+    assigned_zone: Optional[str] = None
     phone_number: Optional[str] = None
     department: Optional[str] = None
     salary_inr: Optional[float] = None
@@ -124,6 +142,8 @@ class StaffOut(BaseModel):
     user_id: int
     employee_code: str
     phone_number: Optional[str] = None
+    account_status: str = "active"
+    assigned_zone: Optional[str] = None
     shift_status: str
     department: Optional[str] = "Valet Operations"
     salary_inr: Optional[float] = None
@@ -504,12 +524,18 @@ class DashboardKPIs(BaseModel):
     pending_pickup_requests: int
     completed_handovers: int
     total_revenue: float = 0.0
+    daily_revenue: float = 0.0
+    weekly_revenue: float = 0.0
+    monthly_revenue: float = 0.0
     avg_stay_duration_mins: float = 0.0
     avg_retrieval_time_mins: float
     active_alerts: int
     total_staff: int
     active_staff: int = 0
+    pending_approvals: int = 0
     new_damages_count: int
+    daily_checkins_series: List[Dict[str, Any]] = []
+    slot_map_preview: List[Dict[str, Any]] = []
 
 
 # ----------------- OTP, PAYMENT & ALERT SCHEMAS -----------------
