@@ -367,11 +367,14 @@ Future<void> showTicketDetailSheet(
     builder: (ctx) {
       bool sending = false;
       bool capturingAfter = false;
+      bool comparing = false;
+      bool confirmingReport = false;
       bool showComparison = false;
       String? deliveryBanner;
       String? launchSmsUri;
       String? launchWaUrl;
       Map<String, dynamic>? inspectionData;
+      Map<String, dynamic>? comparisonReport;
       Map<String, dynamic>? paymentData;
       bool initialized = false;
 
@@ -382,12 +385,34 @@ Future<void> showTicketDetailSheet(
             ApiService.getTicketPayment(ticketId),
           ]);
           if (ctx.mounted) {
+            final insp = res[0];
             setSheetState(() {
-              inspectionData = res[0];
+              inspectionData = insp;
+              comparisonReport = insp['latest_comparison_report'] as Map<String, dynamic>?;
               paymentData = res[1];
             });
           }
         } catch (_) {}
+      }
+
+      Future<void> runAutoComparison(StateSetter setSheetState) async {
+        setSheetState(() => comparing = true);
+        try {
+          final rep = await ApiService.runFullDamageComparison(ticketId);
+          await loadExtras(setSheetState);
+          if (ctx.mounted) {
+            setSheetState(() {
+              comparisonReport = rep;
+            });
+          }
+          onUpdated?.call();
+        } catch (e) {
+          if (ctx.mounted) {
+            ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(e.toString())));
+          }
+        } finally {
+          if (ctx.mounted) setSheetState(() => comparing = false);
+        }
       }
 
       return StatefulBuilder(
@@ -439,14 +464,28 @@ Future<void> showTicketDetailSheet(
             if (pic == null) return;
             setSheetState(() => capturingAfter = true);
             try {
-              await ApiService.uploadInspectionPhoto(
+              final upRes = await ApiService.uploadInspectionPhoto(
                 ticketId: ticketId,
                 filePath: pic.path,
                 angle: angle,
                 phase: 'after_handover',
+                inspectionType: 'EXIT',
               );
               await loadExtras(setSheetState);
+              final loadedBefore = (inspectionData?['before_parking_photos'] as List<dynamic>?) ?? beforePhotos;
+              final hasMatchingEntry = loadedBefore.any((p) => p['angle'] == angle);
+              if (hasMatchingEntry) {
+                await runAutoComparison(setSheetState);
+              }
               onUpdated?.call();
+              if (ctx.mounted && upRes['quality_warning'] != null) {
+                ScaffoldMessenger.of(ctx).showSnackBar(
+                  SnackBar(
+                    content: Text('Quality check ($angle): ${upRes['quality_warning']}'),
+                    backgroundColor: AppTheme.amberWarning,
+                  ),
+                );
+              }
             } catch (e) {
               if (ctx.mounted) {
                 ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text('Photo upload error: $e')));
@@ -565,13 +604,14 @@ Future<void> showTicketDetailSheet(
                 ),
                 const SizedBox(height: 14),
 
-                // Interactive 3D Car Visualization (Module 8)
+                // Interactive 3D Car Visualization with Real Part Markers (Phase 5)
                 Vehicle3DViewer(
                   brand: brand,
                   model: model,
                   colorName: color,
                   vehicleType: vType,
                   licensePlate: plate,
+                  inspectionData: inspectionData,
                 ),
                 const SizedBox(height: 14),
 
@@ -749,11 +789,11 @@ Future<void> showTicketDetailSheet(
                 ],
                 const SizedBox(height: 16),
 
-                // Before Parking & After Handover Photos + Side-by-Side Comparison (Module 9)
+                // Before Parking (ENTRY) & After Handover (EXIT) Guided Inspection
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text('Before Parking (${beforePhotos.length}) • After (${afterPhotos.length})',
+                    Text('ENTRY (${beforePhotos.length}) • EXIT (${afterPhotos.length})',
                         style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
                     TextButton(
                       onPressed: () => setSheetState(() => showComparison = !showComparison),
@@ -761,16 +801,44 @@ Future<void> showTicketDetailSheet(
                     ),
                   ],
                 ),
+                Text(
+                  'Match the same 6 ENTRY angles & distance below for AI Exit comparison:',
+                  style: TextStyle(fontSize: 11.5, color: AppTheme.mutedCol(ctx)),
+                ),
+                const SizedBox(height: 8),
                 Wrap(
                   spacing: 6,
                   runSpacing: 6,
                   children: [
-                    for (final ang in const ['front', 'rear', 'left', 'right', 'damage'])
-                      ActionChip(
-                        avatar: const Icon(Icons.add_a_photo_outlined, size: 15),
-                        label: Text('After: ${ang.toUpperCase()}', style: const TextStyle(fontSize: 11)),
-                        onPressed: capturingAfter ? null : () => captureAfterHandoverPhoto(ang),
-                      ),
+                    for (final entry in const [
+                      {'key': 'front', 'label': 'Front'},
+                      {'key': 'rear', 'label': 'Rear'},
+                      {'key': 'left', 'label': 'Left'},
+                      {'key': 'right', 'label': 'Right'},
+                      {'key': 'bonnet_windshield', 'label': 'Bonnet & Glass'},
+                      {'key': 'wheels_tyres', 'label': 'Wheels & Tyres'},
+                      {'key': 'damage', 'label': 'Close-Up'},
+                    ])
+                      Builder(builder: (_) {
+                        final k = entry['key']!;
+                        final lbl = entry['label']!;
+                        final hasEntry = beforePhotos.any((p) => p['angle'] == k);
+                        final exitMatch = afterPhotos.cast<Map<String, dynamic>>().where((p) => p['angle'] == k).toList();
+                        final hasExit = exitMatch.isNotEmpty;
+                        final qWarn = hasExit && exitMatch.last['quality_status'] != null && exitMatch.last['quality_status'] != 'good';
+                        return ActionChip(
+                          avatar: Icon(
+                            hasExit ? (qWarn ? Icons.warning_amber_rounded : Icons.check_circle_rounded) : Icons.add_a_photo_outlined,
+                            size: 15,
+                            color: hasExit ? (qWarn ? AppTheme.amberWarning : AppTheme.emeraldGreen) : (hasEntry ? AppTheme.skyBlue : null),
+                          ),
+                          label: Text(
+                            hasExit ? '$lbl (EXIT ✓)' : (hasEntry ? 'EXIT: $lbl ★' : 'EXIT: $lbl'),
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          onPressed: capturingAfter ? null : () => captureAfterHandoverPhoto(k),
+                        );
+                      }),
                   ],
                 ),
                 const SizedBox(height: 10),
@@ -814,6 +882,121 @@ Future<void> showTicketDetailSheet(
                     const SizedBox(height: 6),
                     _photoStrip(ctx, afterPhotos),
                   ],
+                ],
+
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: (comparing || beforePhotos.isEmpty || afterPhotos.isEmpty)
+                            ? null
+                            : () => runAutoComparison(setSheetState),
+                        icon: comparing
+                            ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                            : const Icon(Icons.auto_awesome_rounded, size: 17),
+                        label: Text(comparing ? 'Analyzing ENTRY vs EXIT...' : 'Run AI Damage Comparison Report'),
+                      ),
+                    ),
+                  ],
+                ),
+
+                if (comparisonReport != null && comparisonReport!['has_report'] == true) ...[
+                  const SizedBox(height: 12),
+                  Builder(builder: (_) {
+                    final rep = comparisonReport!;
+                    final st = (rep['overall_status'] ?? 'NO NEW DAMAGE DETECTED').toString();
+                    final isNew = st.contains('POSSIBLE NEW');
+                    final isExisting = st.contains('EXISTING');
+                    final isUncertain = st.contains('UNCERTAIN');
+                    final badgeColor = isNew
+                        ? AppTheme.alertCoral
+                        : (isExisting ? AppTheme.amberWarning : (isUncertain ? AppTheme.textMuted : AppTheme.emeraldGreen));
+                    final isConfirmed = rep['confirmed'] == true;
+                    return Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: AppTheme.elevatedBg(ctx).withValues(alpha: 0.45),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: badgeColor.withValues(alpha: 0.65)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(Icons.fact_check_rounded, color: badgeColor, size: 18),
+                              const SizedBox(width: 6),
+                              const Expanded(
+                                child: Text('AI Damage Comparison Report', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5)),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(color: badgeColor.withValues(alpha: 0.16), borderRadius: BorderRadius.circular(8)),
+                                child: Text(st, style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: badgeColor)),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            (rep['report_text'] ?? '').toString(),
+                            style: const TextStyle(fontSize: 11.5, fontFamily: 'monospace', height: 1.38),
+                          ),
+                          const SizedBox(height: 10),
+                          if (isConfirmed)
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                              decoration: BoxDecoration(
+                                color: AppTheme.emeraldGreen.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(Icons.verified_rounded, size: 15, color: AppTheme.emeraldGreen),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      'Confirmed by ${rep['confirmed_by_employee_id'] ?? 'Staff'}',
+                                      style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: AppTheme.emeraldGreen),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            )
+                          else
+                            SizedBox(
+                              width: double.infinity,
+                              child: OutlinedButton.icon(
+                                onPressed: confirmingReport
+                                    ? null
+                                    : () async {
+                                        setSheetState(() => confirmingReport = true);
+                                        try {
+                                          final confirmed = await ApiService.confirmDamageComparisonReport(ticketId);
+                                          if (ctx.mounted) {
+                                            setSheetState(() {
+                                              comparisonReport = confirmed;
+                                              confirmingReport = false;
+                                            });
+                                            ScaffoldMessenger.of(ctx).showSnackBar(
+                                              const SnackBar(content: Text('Inspection comparison report reviewed & saved.')),
+                                            );
+                                          }
+                                        } catch (e) {
+                                          if (ctx.mounted) {
+                                            setSheetState(() => confirmingReport = false);
+                                            ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(e.toString())));
+                                          }
+                                        }
+                                      },
+                                icon: const Icon(Icons.check_circle_outline_rounded, size: 17),
+                                label: Text(confirmingReport ? 'Confirming...' : 'Review & Confirm Inspection Report'),
+                              ),
+                            ),
+                        ],
+                      ),
+                    );
+                  }),
                 ],
 
                 const SizedBox(height: 16),

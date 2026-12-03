@@ -2,12 +2,17 @@ import os
 import shutil
 import json
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from datetime import datetime, timezone
+import cv2
+import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, status
 from sqlalchemy.orm import Session
 from app.database.session import get_db
-from app.models.models import ValetTicket, VehicleImage, DamageReport, SecurityAlert
+from app.models.models import (
+    ValetTicket, VehicleInspection, VehicleImage, DamageReport,
+    SecurityAlert, ValetStaff, DamageComparisonReport
+)
 from app.schemas.schemas import DamageReportOut, InspectionComparisonOut
 from app.core.security import require_roles
 from app.core.config import settings
@@ -21,38 +26,129 @@ router = APIRouter(prefix="/api/inspection", tags=["Inspection & AI Damage Asses
 detector = VehicleDamageDetector()
 comparator = VehicleImageComparator(detector)
 
+CORE_INSPECTION_ANGLES = (
+    "front",
+    "rear",
+    "left",
+    "right",
+    "bonnet_windshield",
+    "wheels_tyres",
+)
+ALLOWED_INSPECTION_ANGLES = CORE_INSPECTION_ANGLES + ("interior", "damage")
 
-def _normalize_phase(raw: str) -> str:
-    val = (raw or "before_parking").strip().lower()
-    if val in ("check_in", "before", "before_parking"):
-        return "before_parking"
-    if val in ("check_out", "after", "after_handover"):
-        return "after_handover"
-    return "before_parking"
+
+def _normalize_phase_and_type(raw_phase: str, raw_type: Optional[str] = None) -> Tuple[str, str]:
+    t_val = (raw_type or "").strip().upper()
+    if t_val == "EXIT":
+        return "after_handover", "EXIT"
+    if t_val == "ENTRY":
+        return "before_parking", "ENTRY"
+    val = (raw_phase or "before_parking").strip().lower()
+    if val in ("check_out", "after", "after_handover", "exit"):
+        return "after_handover", "EXIT"
+    return "before_parking", "ENTRY"
+
+
+def _evaluate_capture_quality(image_path: str) -> Tuple[float, str, Optional[str]]:
+    """
+    Real OpenCV quality check for blur (Laplacian variance) and exposure (HSV brightness)
+    so employees get immediate retake guidance for unusable inspection photos.
+    """
+    img = cv2.imread(image_path)
+    if img is None:
+        return 0.0, "unreadable", "Unable to decode image file. Please capture again."
+    h, w = img.shape[:2]
+    if h < 60 or w < 60:
+        return 0.25, "low_resolution", "Image resolution is too small for reliable damage detection."
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    brightness = float(np.mean(hsv[:, :, 2]))
+
+    warnings = []
+    status_lbl = "good"
+    if lap_var < 25.0 and min(h, w) >= 240:
+        status_lbl = "blurry"
+        warnings.append("Photo appears slightly blurry; hold steady for sharper inspection detail.")
+    if brightness < 35.0:
+        status_lbl = "too_dark" if status_lbl == "good" else status_lbl
+        warnings.append("Lighting is very dark; capture in brighter lighting if possible.")
+    elif brightness > 240.0:
+        status_lbl = "overexposed" if status_lbl == "good" else status_lbl
+        warnings.append("Strong glare/overexposure detected; adjust angle slightly to reduce reflections.")
+
+    sharp_score = min(1.0, lap_var / 150.0) if lap_var > 0 else 0.0
+    bright_penalty = 0.0 if (35.0 <= brightness <= 240.0) else 0.25
+    quality_score = round(max(0.1, min(1.0, 0.45 + 0.55 * sharp_score - bright_penalty)), 2)
+    return quality_score, status_lbl, (" ".join(warnings) if warnings else None)
+
+
+def _resolve_employee_code(db: Session, current_user: dict) -> str:
+    user_id = int(current_user["sub"])
+    sp = db.query(ValetStaff).filter(ValetStaff.user_id == user_id).first()
+    if sp and sp.employee_code:
+        return sp.employee_code
+    role = str(current_user.get("role", "")).lower()
+    return "SUPER-ADMIN" if role in ("admin", "super_admin") else f"USR-{user_id}"
+
+
+def _get_or_create_inspection(
+    db: Session,
+    ticket: ValetTicket,
+    inspection_type: str,
+    employee_code: str,
+    user_id: int,
+) -> VehicleInspection:
+    existing = (
+        db.query(VehicleInspection)
+        .filter(
+            VehicleInspection.ticket_id == ticket.id,
+            VehicleInspection.inspection_type == inspection_type,
+        )
+        .order_by(VehicleInspection.id.asc())
+        .first()
+    )
+    if existing:
+        return existing
+    insp = VehicleInspection(
+        ticket_id=ticket.id,
+        vehicle_id=ticket.vehicle_id,
+        inspection_type=inspection_type,
+        employee_id=employee_code,
+        employee_user_id=user_id,
+        status="in_progress",
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(insp)
+    db.commit()
+    db.refresh(insp)
+    return insp
 
 
 @router.post("/upload/{ticket_id}")
 async def upload_inspection_image(
     ticket_id: int,
-    phase: str = Form("before_parking"),  # before_parking (check_in), after_handover (check_out)
-    angle: str = Form("front"),           # front, rear, left, right, interior, damage
+    phase: str = Form("before_parking"),           # before_parking / after_handover
+    inspection_type: Optional[str] = Form(None),   # ENTRY / EXIT
+    angle: str = Form("front"),                    # front, rear, left, right, bonnet_windshield, wheels_tyres, interior, damage
     damage_notes: Optional[str] = Form(None),
     file: UploadFile = File(...),
     current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
     """
-    Upload a vehicle inspection photograph against the same vehicle_id & ticket_id,
-    preserve original photos + UTC timestamp, mirror to Supabase Storage if configured,
-    and run AI condition analysis.
+    Phase 1: Capture & preserve ENTRY / EXIT vehicle inspection photographs against vehicle_id,
+    ticket_id, inspection_id, employee_id, camera angle, UTC timestamp, and quality score.
+    Never overwrites existing ENTRY photographs.
     """
     ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Valet ticket not found.")
 
-    norm_phase = _normalize_phase(phase)
+    norm_phase, norm_type = _normalize_phase_and_type(phase, inspection_type)
     clean_angle = (angle or "front").strip().lower()
-    if clean_angle not in ("front", "rear", "left", "right", "interior", "damage"):
+    if clean_angle not in ALLOWED_INSPECTION_ANGLES:
         clean_angle = "damage"
 
     ext = Path(file.filename or "photo.jpg").suffix.lower() or ".jpg"
@@ -62,22 +158,34 @@ async def upload_inspection_image(
     upload_dir = Path(settings.UPLOAD_DIR)
     upload_dir.mkdir(parents=True, exist_ok=True)
 
+    user_id = int(current_user["sub"])
+    employee_code = _resolve_employee_code(db, current_user)
+    inspection = _get_or_create_inspection(db, ticket, norm_type, employee_code, user_id)
+
     ts_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    filename = f"veh_{ticket.vehicle_id}_tkt_{ticket_id}_{norm_phase}_{clean_angle}_{ts_ms}{ext}"
+    filename = f"veh_{ticket.vehicle_id}_tkt_{ticket_id}_{norm_type.lower()}_{clean_angle}_{ts_ms}{ext}"
     saved_path = upload_dir / filename
 
     with open(saved_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
+    quality_score, quality_status, quality_warning = _evaluate_capture_quality(str(saved_path))
     stored_url, storage_backend = StorageService.save_vehicle_photo(saved_path, filename)
 
     img_record = VehicleImage(
         ticket_id=ticket.id,
         vehicle_id=ticket.vehicle_id,
+        inspection_id=inspection.id,
+        inspection_type=norm_type,
         phase=norm_phase,
         angle=clean_angle,
         file_path=stored_url,
         storage_backend=storage_backend,
+        employee_id=employee_code,
+        employee_user_id=user_id,
+        quality_score=quality_score,
+        quality_status=quality_status,
+        capture_warnings=quality_warning,
         damage_notes=damage_notes.strip() if damage_notes else None,
         uploaded_at=datetime.now(timezone.utc)
     )
@@ -85,9 +193,9 @@ async def upload_inspection_image(
     db.commit()
     db.refresh(img_record)
 
-    # 2. Run Automated AI Damage Detection on local captured file
+    # Run initial visual scan safely (never falsely mark uncompared EXIT findings as confirmed new damage here)
     try:
-        detected_damages, annotated_path, detection_mode = detector.detect_damages(str(saved_path))
+        detected_damages, annotated_path, detection_mode = detector.detect_damages(str(saved_path), angle=clean_angle)
         static_annotated_path = f"/static/inspections/{Path(annotated_path).name}"
 
         for dmg in detected_damages:
@@ -96,34 +204,45 @@ async def upload_inspection_image(
                 image_id=img_record.id,
                 phase=norm_phase,
                 angle=clean_angle,
+                vehicle_part=dmg.get("vehicle_part"),
                 damage_type=dmg["damage_type"],
                 severity=dmg["severity"],
                 confidence_score=dmg["confidence_score"],
+                part_confidence=dmg.get("part_confidence"),
                 bounding_box=json.dumps(dmg["bounding_box"]),
-                is_new_damage=(norm_phase == "after_handover"),
+                damage_coordinates=json.dumps(dmg.get("damage_coordinates")) if dmg.get("damage_coordinates") else None,
+                segmentation_mask=json.dumps(dmg.get("mask_polygon")) if dmg.get("mask_polygon") else None,
+                is_new_damage=False,
+                classification_status="EXISTING DAMAGE" if norm_type == "ENTRY" else "PENDING_COMPARISON",
                 detection_method=detection_mode,
                 annotated_image_path=static_annotated_path,
-                comparison_summary=f"Detected {dmg['severity']} {dmg['damage_type']} during {norm_phase} visual inspection.",
+                comparison_summary=f"Detected {dmg['severity']} {dmg['damage_type']} on {dmg.get('vehicle_part') or clean_angle} during {norm_type} inspection.",
                 created_at=datetime.now(timezone.utc)
             )
             db.add(dr)
 
         db.commit()
 
-        if norm_phase == "before_parking" and ticket.status == "requested":
+        if norm_type == "ENTRY" and ticket.status == "requested":
             ticket.status = "checked_in"
             ticket.check_in_time = datetime.now(timezone.utc)
             db.commit()
 
         return {
-            "message": "Image uploaded and preserved with timestamp.",
+            "message": f"{norm_type} inspection photo captured and preserved.",
             "image_id": img_record.id,
+            "inspection_id": inspection.id,
+            "inspection_type": norm_type,
             "ticket_id": ticket.id,
             "vehicle_id": ticket.vehicle_id,
+            "employee_id": employee_code,
             "phase": norm_phase,
             "angle": clean_angle,
             "file_path": stored_url,
             "storage_backend": storage_backend,
+            "quality_score": quality_score,
+            "quality_status": quality_status,
+            "quality_warning": quality_warning,
             "annotated_image_path": static_annotated_path,
             "detection_mode": detection_mode,
             "damages_found_count": len(detected_damages),
@@ -134,14 +253,20 @@ async def upload_inspection_image(
     except Exception as e:
         print(f"[AI INSPECTION ERROR] {e}")
         return {
-            "message": "Image uploaded and preserved (AI scan warning).",
+            "message": f"{norm_type} image preserved (AI scan warning).",
             "image_id": img_record.id,
+            "inspection_id": inspection.id,
+            "inspection_type": norm_type,
             "ticket_id": ticket.id,
             "vehicle_id": ticket.vehicle_id,
+            "employee_id": employee_code,
             "phase": norm_phase,
             "angle": clean_angle,
             "file_path": stored_url,
             "storage_backend": storage_backend,
+            "quality_score": quality_score,
+            "quality_status": quality_status,
+            "quality_warning": quality_warning,
             "damages_found_count": 0,
             "damages": [],
             "uploaded_at": img_record.uploaded_at.isoformat() if img_record.uploaded_at else None,
@@ -153,10 +278,19 @@ def delete_inspection_image(
     current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
-    """Delete an inspection photo before/after submission."""
+    """Delete an inspection photo; protects original ENTRY evidence once EXIT inspection starts."""
     img = db.query(VehicleImage).filter(VehicleImage.id == image_id).first()
     if not img:
         raise HTTPException(status_code=404, detail="Image not found.")
+    _, norm_type = _normalize_phase_and_type(img.phase, img.inspection_type)
+    if norm_type == "ENTRY":
+        exit_exists = (
+            db.query(VehicleInspection)
+            .filter(VehicleInspection.ticket_id == img.ticket_id, VehicleInspection.inspection_type == "EXIT")
+            .first()
+        )
+        if exit_exists:
+            raise HTTPException(status_code=400, detail="Original ENTRY photographs are locked once EXIT inspection has started.")
     db.delete(img)
     db.commit()
     return {"message": "Photo removed."}
@@ -168,7 +302,7 @@ def get_ticket_inspection_report(
     current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
     db: Session = Depends(get_db)
 ):
-    """Retrieve BEFORE PARKING vs AFTER HANDOVER vehicle photos and side-by-side comparison pairs."""
+    """Retrieve ENTRY vs EXIT inspections, photographs (with quality & employee metadata), and side-by-side pairs."""
     ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found.")
@@ -179,32 +313,53 @@ def get_ticket_inspection_report(
         .order_by(VehicleImage.uploaded_at.asc())
         .all()
     )
+    inspections = (
+        db.query(VehicleInspection)
+        .filter(VehicleInspection.ticket_id == ticket_id)
+        .order_by(VehicleInspection.created_at.asc())
+        .all()
+    )
     damages = db.query(DamageReport).filter(DamageReport.ticket_id == ticket_id).all()
+
+    entry_insp = next((i for i in inspections if i.inspection_type == "ENTRY"), None)
+    exit_insp = next((i for i in inspections if i.inspection_type == "EXIT"), None)
 
     before_photos = []
     after_photos = []
     all_images = []
     for img in images:
+        norm_phase, norm_type = _normalize_phase_and_type(img.phase, img.inspection_type)
         item = {
             "id": img.id,
             "vehicle_id": img.vehicle_id,
             "ticket_id": img.ticket_id,
-            "phase": _normalize_phase(img.phase),
+            "inspection_id": img.inspection_id,
+            "inspection_type": norm_type,
+            "phase": norm_phase,
             "angle": img.angle,
             "url": img.file_path,
             "storage_backend": img.storage_backend,
+            "employee_id": img.employee_id,
+            "quality_score": img.quality_score,
+            "quality_status": img.quality_status or "good",
+            "capture_warnings": img.capture_warnings,
             "damage_notes": img.damage_notes,
             "uploaded_at": img.uploaded_at.isoformat() if img.uploaded_at else None,
         }
         all_images.append(item)
-        if item["phase"] == "after_handover":
+        if norm_type == "EXIT":
             after_photos.append(item)
         else:
             before_photos.append(item)
 
-    # Side-by-side pairs per angle
+    entry_angles_captured = {p["angle"] for p in before_photos}
+    exit_angles_captured = {p["angle"] for p in after_photos}
+    missing_entry_angles = [a for a in CORE_INSPECTION_ANGLES if a not in entry_angles_captured]
+    missing_exit_angles = [a for a in CORE_INSPECTION_ANGLES if a not in exit_angles_captured]
+
+    # Side-by-side pairs per angle across all 6 core + close-up angles
     side_by_side = []
-    for ang in ("front", "rear", "left", "right", "interior", "damage"):
+    for ang in ALLOWED_INSPECTION_ANGLES:
         b = [p for p in before_photos if p["angle"] == ang]
         a = [p for p in after_photos if p["angle"] == ang]
         if b or a:
@@ -213,6 +368,18 @@ def get_ticket_inspection_report(
                 "before": b[-1] if b else None,
                 "after": a[-1] if a else None,
             })
+
+    def _serialize_insp(insp: Optional[VehicleInspection]):
+        if not insp:
+            return None
+        return {
+            "id": insp.id,
+            "inspection_type": insp.inspection_type,
+            "employee_id": insp.employee_id,
+            "status": insp.status,
+            "created_at": insp.created_at.isoformat() if insp.created_at else None,
+            "reviewed_at": insp.reviewed_at.isoformat() if insp.reviewed_at else None,
+        }
 
     return {
         "ticket_id": ticket.id,
@@ -224,21 +391,36 @@ def get_ticket_inspection_report(
             "model": ticket.vehicle.model,
             "color": ticket.vehicle.color
         },
+        "entry_inspection": _serialize_insp(entry_insp),
+        "exit_inspection": _serialize_insp(exit_insp),
+        "required_angles": list(CORE_INSPECTION_ANGLES),
+        "missing_entry_angles": missing_entry_angles,
+        "missing_exit_angles": missing_exit_angles,
         "total_images_captured": len(images),
         "total_damages_recorded": len(damages),
         "before_parking_photos": before_photos,
         "after_handover_photos": after_photos,
         "side_by_side_comparison": side_by_side,
         "images": all_images,
+        "latest_comparison_report": _serialize_comparison_report(
+            db.query(DamageComparisonReport)
+            .filter(DamageComparisonReport.ticket_id == ticket_id)
+            .order_by(DamageComparisonReport.created_at.desc(), DamageComparisonReport.id.desc())
+            .first()
+        ),
         "damage_reports": [
             {
                 "id": dr.id,
                 "phase": dr.phase,
                 "angle": dr.angle,
+                "vehicle_part": dr.vehicle_part,
                 "damage_type": dr.damage_type,
                 "severity": dr.severity,
                 "confidence_score": dr.confidence_score,
+                "part_confidence": dr.part_confidence,
                 "bounding_box": json.loads(dr.bounding_box) if dr.bounding_box else None,
+                "damage_coordinates": json.loads(dr.damage_coordinates) if dr.damage_coordinates else None,
+                "classification_status": dr.classification_status,
                 "is_new_damage": dr.is_new_damage,
                 "detection_method": dr.detection_method,
                 "annotated_image_url": dr.annotated_image_path,
@@ -259,27 +441,41 @@ def compare_checkin_checkout_damages(
     Executes automated image alignment and differential comparison between
     Check-in and Check-out images for a specific vehicle perspective angle.
     """
-    checkin_img = db.query(VehicleImage).filter(
-        VehicleImage.ticket_id == ticket_id,
-        VehicleImage.phase.in_(["check_in", "before_parking"]),
-        VehicleImage.angle == angle
-    ).first()
+    checkin_img = (
+        db.query(VehicleImage)
+        .filter(
+            VehicleImage.ticket_id == ticket_id,
+            VehicleImage.phase.in_(["check_in", "before_parking"]),
+            VehicleImage.angle == angle
+        )
+        .order_by(VehicleImage.uploaded_at.desc())
+        .first()
+    )
 
-    checkout_img = db.query(VehicleImage).filter(
-        VehicleImage.ticket_id == ticket_id,
-        VehicleImage.phase.in_(["check_out", "after_handover"]),
-        VehicleImage.angle == angle
-    ).first()
+    checkout_img = (
+        db.query(VehicleImage)
+        .filter(
+            VehicleImage.ticket_id == ticket_id,
+            VehicleImage.phase.in_(["check_out", "after_handover"]),
+            VehicleImage.angle == angle
+        )
+        .order_by(VehicleImage.uploaded_at.desc())
+        .first()
+    )
 
     if not checkin_img or not checkout_img:
         raise HTTPException(
             status_code=400,
-            detail=f"Both Check-In and Check-Out photographs are required for angle '{angle}' to perform comparison."
+            detail=f"Both ENTRY and EXIT photographs are required for angle '{angle}' to perform comparison."
         )
 
-    # Clean local paths
-    p_checkin = checkin_img.file_path.lstrip("/")
-    p_checkout = checkout_img.file_path.lstrip("/")
+    p_checkin = StorageService.ensure_local_image_path(checkin_img.file_path)
+    p_checkout = StorageService.ensure_local_image_path(checkout_img.file_path)
+    if not p_checkin or not p_checkout:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unable to read stored ENTRY/EXIT image files for angle '{angle}'."
+        )
 
     comparison_result = comparator.compare_checkin_checkout(
         checkin_img_path=p_checkin,
@@ -288,40 +484,96 @@ def compare_checkin_checkout_damages(
         angle=angle
     )
 
-    # If new damages are detected, record them in DB and dispatch a security alert
     ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
-    new_damages_list = []
+
+    # Clear prior comparison-derived checkout alerts/findings for this angle before storing refreshed comparison
+    db.query(DamageReport).filter(
+        DamageReport.ticket_id == ticket_id,
+        DamageReport.phase == "check_out",
+        DamageReport.angle == angle,
+        DamageReport.detection_method == "ALIGNED_AI_COMPARATOR",
+    ).delete(synchronize_session=False)
+
+    def _to_out_list(rows, phase_lbl: str, start_idx: int, is_new: bool):
+        out = []
+        for idx, d in enumerate(rows, start_idx):
+            out.append(
+                DamageReportOut(
+                    id=idx,
+                    ticket_id=ticket_id,
+                    phase=phase_lbl,
+                    angle=angle,
+                    vehicle_part=d.get("vehicle_part"),
+                    damage_type=d["damage_type"],
+                    severity=d["severity"],
+                    confidence_score=d["confidence_score"],
+                    part_confidence=d.get("part_confidence"),
+                    bounding_box=json.dumps(d.get("aligned_bounding_box") or d["bounding_box"]),
+                    damage_coordinates=json.dumps(d.get("damage_coordinates")) if d.get("damage_coordinates") else None,
+                    classification_status=d.get("classification_status"),
+                    is_new_damage=is_new,
+                    detection_method="ALIGNED_AI_COMPARATOR",
+                    annotated_image_path=comparison_result["comparison_image_url"] if is_new else "",
+                    comparison_summary=d.get("comparison_reason") or "",
+                    created_at=datetime.now(timezone.utc),
+                )
+            )
+        return out
 
     for nd in comparison_result["new_damages_detected"]:
-        nd_report = DamageReport(
+        db.add(DamageReport(
             ticket_id=ticket_id,
             image_id=checkout_img.id,
             phase="check_out",
             angle=angle,
+            vehicle_part=nd.get("vehicle_part"),
             damage_type=nd["damage_type"],
             severity=nd["severity"],
             confidence_score=nd["confidence_score"],
-            bounding_box=json.dumps(nd["bounding_box"]),
+            part_confidence=nd.get("part_confidence"),
+            bounding_box=json.dumps(nd.get("aligned_bounding_box") or nd["bounding_box"]),
+            damage_coordinates=json.dumps(nd.get("damage_coordinates")) if nd.get("damage_coordinates") else None,
             is_new_damage=True,
-            detection_method="SSIM_Differential_Comparator",
+            classification_status="POSSIBLE NEW DAMAGE",
+            detection_method="ALIGNED_AI_COMPARATOR",
             annotated_image_path=comparison_result["comparison_image_url"],
-            comparison_summary=f"NEW {nd['severity']} {nd['damage_type']} detected during checkout (absent at check-in).",
+            comparison_summary=f"POSSIBLE NEW {nd['severity']} {nd['damage_type']} on {nd.get('vehicle_part') or angle} (absent at ENTRY).",
             created_at=datetime.now(timezone.utc)
-        )
-        db.add(nd_report)
-        new_damages_list.append(nd_report)
+        ))
+
+    for unc in comparison_result.get("uncertain_findings", []):
+        db.add(DamageReport(
+            ticket_id=ticket_id,
+            image_id=checkout_img.id,
+            phase="check_out",
+            angle=angle,
+            vehicle_part=unc.get("vehicle_part"),
+            damage_type=unc["damage_type"],
+            severity=unc["severity"],
+            confidence_score=unc["confidence_score"],
+            part_confidence=unc.get("part_confidence"),
+            bounding_box=json.dumps(unc.get("aligned_bounding_box") or unc["bounding_box"]),
+            damage_coordinates=json.dumps(unc.get("damage_coordinates")) if unc.get("damage_coordinates") else None,
+            is_new_damage=False,
+            classification_status="UNCERTAIN / NEEDS MANUAL REVIEW",
+            detection_method="ALIGNED_AI_COMPARATOR",
+            annotated_image_path=comparison_result["comparison_image_url"],
+            comparison_summary=unc.get("comparison_reason") or "Uncertain EXIT comparison; manual verification requested.",
+            created_at=datetime.now(timezone.utc)
+        ))
 
     if comparison_result["total_new_damages"] > 0:
+        parts_list = ", ".join(sorted({str(d.get("vehicle_part") or angle) for d in comparison_result["new_damages_detected"]}))
         NotificationService.dispatch_security_alert(
             db,
             ticket_id=ticket_id,
             vehicle_id=ticket.vehicle_id,
             alert_type="damage_detected",
             severity="high",
-            title=f"NEW DAMAGE DETECTED: Vehicle {ticket.vehicle.license_plate}",
+            title=f"POSSIBLE NEW DAMAGE: Vehicle {ticket.vehicle.license_plate}",
             description=(
-                f"Automated checkout inspection flagged {comparison_result['total_new_damages']} new "
-                f"damage anomaly on the {angle} panel that was not present during initial check-in."
+                f"AI EXIT comparison flagged {comparison_result['total_new_damages']} possible new finding(s) on {parts_list} "
+                f"that were not present in the aligned ENTRY photo."
             )
         )
 
@@ -329,30 +581,362 @@ def compare_checkin_checkout_damages(
 
     return {
         "ticket_id": ticket_id,
-        "pre_existing_damages": [
-            DamageReportOut(
-                id=i, ticket_id=ticket_id, phase="check_in", angle=angle,
-                damage_type=d["damage_type"], severity=d["severity"],
-                confidence_score=d["confidence_score"], bounding_box=json.dumps(d["bounding_box"]),
-                is_new_damage=False, detection_method="YOLOv8_CV_Hybrid",
-                annotated_image_path="", comparison_summary="", created_at=datetime.now(timezone.utc)
-            ) for i, d in enumerate(comparison_result["pre_existing_damages"], 1)
-        ],
-        "new_damages_detected": [
-            DamageReportOut(
-                id=i, ticket_id=ticket_id, phase="check_out", angle=angle,
-                damage_type=d["damage_type"], severity=d["severity"],
-                confidence_score=d["confidence_score"], bounding_box=json.dumps(d["bounding_box"]),
-                is_new_damage=True, detection_method="SSIM_Differential_Comparator",
-                annotated_image_path=comparison_result["comparison_image_url"],
-                comparison_summary="", created_at=datetime.now(timezone.utc)
-            ) for i, d in enumerate(comparison_result["new_damages_detected"], 100)
-        ],
+        "angle": angle,
+        "overall_classification": comparison_result["overall_classification"],
+        "alignment_quality": comparison_result["alignment_quality"],
+        "inlier_count": comparison_result["inlier_count"],
+        "quality_notes": comparison_result["quality_notes"],
+        "pre_existing_damages": _to_out_list(comparison_result["pre_existing_damages"], "check_in", 1, False),
+        "new_damages_detected": _to_out_list(comparison_result["new_damages_detected"], "check_out", 100, True),
+        "uncertain_findings": _to_out_list(comparison_result.get("uncertain_findings", []), "check_out", 200, False),
         "total_new_damages": comparison_result["total_new_damages"],
         "structural_similarity_score": comparison_result["structural_similarity_score"],
         "status": comparison_result["status"],
         "comparison_image_url": comparison_result["comparison_image_url"]
     }
+
+
+def _serialize_comparison_report(rep: Optional[DamageComparisonReport]) -> Optional[dict]:
+    if not rep:
+        return None
+    return {
+        "id": rep.id,
+        "has_report": True,
+        "ticket_id": rep.ticket_id,
+        "vehicle_id": rep.vehicle_id,
+        "entry_inspection_id": rep.entry_inspection_id,
+        "exit_inspection_id": rep.exit_inspection_id,
+        "overall_status": rep.overall_status,
+        "existing_damages": json.loads(rep.existing_damages_json) if rep.existing_damages_json else [],
+        "possible_new_damages": json.loads(rep.new_damages_json) if rep.new_damages_json else [],
+        "uncertain_findings": json.loads(rep.uncertain_items_json) if rep.uncertain_items_json else [],
+        "unchanged_parts": json.loads(rep.unchanged_parts_json) if rep.unchanged_parts_json else [],
+        "evidence_pairs": json.loads(rep.evidence_pairs_json) if rep.evidence_pairs_json else [],
+        "report_text": rep.report_text,
+        "confirmed": rep.confirmed_at is not None,
+        "confirmed_by_employee_id": rep.confirmed_by_employee_id,
+        "confirmed_at": rep.confirmed_at.isoformat() if rep.confirmed_at else None,
+        "employee_notes": rep.employee_notes,
+        "created_at": rep.created_at.isoformat() if rep.created_at else None,
+    }
+
+
+@router.post("/compare-all/{ticket_id}")
+def generate_full_comparison_report(
+    ticket_id: int,
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """
+    Phase 6: Runs automated before-and-after AI comparison across ALL matched ENTRY vs EXIT
+    angles, builds the structured Damage Comparison Report with photographic evidence, and persists it.
+    """
+    ticket = db.query(ValetTicket).filter(ValetTicket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found.")
+
+    images = (
+        db.query(VehicleImage)
+        .filter(VehicleImage.ticket_id == ticket_id)
+        .order_by(VehicleImage.uploaded_at.asc())
+        .all()
+    )
+    entry_by_angle = {}
+    exit_by_angle = {}
+    for img in images:
+        _, itype = _normalize_phase_and_type(img.phase, img.inspection_type)
+        if itype == "EXIT":
+            exit_by_angle[img.angle] = img
+        else:
+            entry_by_angle[img.angle] = img
+
+    matched_angles = [a for a in ALLOWED_INSPECTION_ANGLES if a in entry_by_angle and a in exit_by_angle]
+    if not matched_angles:
+        raise HTTPException(
+            status_code=400,
+            detail="Capture at least one matching EXIT angle corresponding to an ENTRY photograph to generate the AI comparison report.",
+        )
+
+    all_existing = []
+    all_new = []
+    all_uncertain = []
+    evidence_pairs = []
+    inspected_clean_parts = set()
+
+    angle_parts_map = {
+        "front": ["Front bumper", "Bonnet", "Windshield", "Left mirror", "Right mirror"],
+        "rear": ["Rear bumper", "Rear windshield"],
+        "left": ["Left front door", "Left rear door", "Front-left wheel", "Rear-left wheel"],
+        "right": ["Right front door", "Right rear door", "Front-right wheel", "Rear-right wheel"],
+        "bonnet_windshield": ["Bonnet", "Windshield", "Roof"],
+        "wheels_tyres": ["Front-left wheel", "Front-right wheel", "Rear-left wheel", "Rear-right wheel"],
+    }
+
+    # Refresh comparator checkout records cleanly across matched angles
+    db.query(DamageReport).filter(
+        DamageReport.ticket_id == ticket_id,
+        DamageReport.phase == "check_out",
+        DamageReport.detection_method == "ALIGNED_AI_COMPARATOR",
+    ).delete(synchronize_session=False)
+
+    for ang in matched_angles:
+        in_img = entry_by_angle[ang]
+        out_img = exit_by_angle[ang]
+        p_in = StorageService.ensure_local_image_path(in_img.file_path)
+        p_out = StorageService.ensure_local_image_path(out_img.file_path)
+        if not p_in or not p_out:
+            all_uncertain.append({
+                "angle": ang,
+                "vehicle_part": ang,
+                "damage_type": "unreadable_image",
+                "confidence_score": 0.0,
+                "reason": f"Could not access ENTRY/EXIT photograph files for {ang}.",
+            })
+            continue
+
+        res = comparator.compare_checkin_checkout(p_in, p_out, ticket_id=ticket_id, angle=ang)
+        evidence_pairs.append({
+            "angle": ang,
+            "entry_image_url": in_img.file_path,
+            "exit_image_url": out_img.file_path,
+            "comparison_image_url": res["comparison_image_url"],
+            "classification": res["overall_classification"],
+            "ssim_score": res["structural_similarity_score"],
+            "quality_notes": res["quality_notes"],
+        })
+
+        for ex in res["pre_existing_damages"]:
+            all_existing.append({
+                "angle": ang,
+                "vehicle_part": ex.get("vehicle_part") or ang,
+                "damage_type": ex["damage_type"],
+                "severity": ex["severity"],
+                "confidence_score": ex["confidence_score"],
+                "entry_image_url": in_img.file_path,
+                "exit_image_url": out_img.file_path,
+                "classification": "EXISTING DAMAGE",
+            })
+
+        for nd in res["new_damages_detected"]:
+            all_new.append({
+                "angle": ang,
+                "vehicle_part": nd.get("vehicle_part") or ang,
+                "damage_type": nd["damage_type"],
+                "severity": nd["severity"],
+                "confidence_score": nd["confidence_score"],
+                "entry_image_url": in_img.file_path,
+                "exit_image_url": out_img.file_path,
+                "comparison_image_url": res["comparison_image_url"],
+                "classification": "POSSIBLE NEW DAMAGE",
+            })
+            db.add(DamageReport(
+                ticket_id=ticket_id,
+                image_id=out_img.id,
+                phase="check_out",
+                angle=ang,
+                vehicle_part=nd.get("vehicle_part"),
+                damage_type=nd["damage_type"],
+                severity=nd["severity"],
+                confidence_score=nd["confidence_score"],
+                part_confidence=nd.get("part_confidence"),
+                bounding_box=json.dumps(nd.get("aligned_bounding_box") or nd["bounding_box"]),
+                damage_coordinates=json.dumps(nd.get("damage_coordinates")) if nd.get("damage_coordinates") else None,
+                is_new_damage=True,
+                classification_status="POSSIBLE NEW DAMAGE",
+                detection_method="ALIGNED_AI_COMPARATOR",
+                annotated_image_path=res["comparison_image_url"],
+                comparison_summary=f"POSSIBLE NEW {nd['severity']} {nd['damage_type']} on {nd.get('vehicle_part') or ang}.",
+                created_at=datetime.now(timezone.utc),
+            ))
+
+        for unc in res.get("uncertain_findings", []):
+            all_uncertain.append({
+                "angle": ang,
+                "vehicle_part": unc.get("vehicle_part") or ang,
+                "damage_type": unc["damage_type"],
+                "confidence_score": unc["confidence_score"],
+                "reason": unc.get("comparison_reason") or "Uncertain region; manual inspection requested.",
+                "classification": "UNCERTAIN / NEEDS MANUAL REVIEW",
+            })
+
+        if res["quality_notes"] and not res.get("uncertain_findings"):
+            all_uncertain.append({
+                "angle": ang,
+                "vehicle_part": ang,
+                "damage_type": "quality_warning",
+                "confidence_score": 0.5,
+                "reason": " ".join(res["quality_notes"]),
+                "classification": "UNCERTAIN / NEEDS MANUAL REVIEW",
+            })
+
+        if not res["new_damages_detected"] and not res.get("uncertain_findings"):
+            for p in angle_parts_map.get(ang, []):
+                inspected_clean_parts.add(p)
+
+    # Unchanged parts = clean parts not carrying new damage
+    new_damage_parts = {str(x["vehicle_part"]) for x in all_new}
+    unchanged_parts = sorted(p for p in inspected_clean_parts if p not in new_damage_parts)
+
+    if all_new:
+        overall_status = "POSSIBLE NEW DAMAGE"
+    elif all_uncertain:
+        overall_status = "UNCERTAIN / NEEDS MANUAL REVIEW"
+    elif all_existing:
+        overall_status = "EXISTING DAMAGE"
+    else:
+        overall_status = "NO NEW DAMAGE DETECTED"
+
+    plate = ticket.vehicle.license_plate if ticket.vehicle else ticket.ticket_uuid
+    lines = [
+        "VEHICLE DAMAGE COMPARISON",
+        f"Vehicle: {plate} ({ticket.vehicle.make} {ticket.vehicle.model})" if ticket.vehicle else f"Vehicle: {plate}",
+        "",
+        "ENTRY INSPECTION:",
+    ]
+    if all_existing:
+        for ex in all_existing:
+            lines.append(f"- {ex['vehicle_part']}: Existing {ex['damage_type'].replace('_', ' ')} ({int(ex['confidence_score']*100)}%)")
+    else:
+        lines.append("- No pre-existing damage detected on inspected ENTRY angles.")
+
+    lines.extend(["", "EXIT INSPECTION:"])
+    for ev in evidence_pairs:
+        lines.append(f"- Angle {ev['angle'].upper()}: {ev['classification']} (SSIM={ev['ssim_score']})")
+    for nd in all_new:
+        lines.append(f"- {nd['vehicle_part']}: Possible new {nd['damage_type'].replace('_', ' ')} ({int(nd['confidence_score']*100)}%)")
+
+    lines.extend(["", "COMPARISON RESULT:", "1. Existing damage:"])
+    if all_existing:
+        for ex in all_existing:
+            lines.append(f"   {ex['vehicle_part']} - {ex['damage_type'].replace('_', ' ').title()}")
+    else:
+        lines.append("   None recorded")
+
+    lines.append("2. Potentially new damage:")
+    if all_new:
+        for nd in all_new:
+            lines.append(f"   {nd['vehicle_part']} - {nd['damage_type'].replace('_', ' ').title()} ({int(nd['confidence_score']*100)}% AI conf.)")
+    else:
+        lines.append("   None detected")
+
+    lines.append("3. Unchanged areas:")
+    lines.append(f"   {', '.join(unchanged_parts) if unchanged_parts else 'Other inspected panels clean'}")
+
+    if all_uncertain:
+        lines.append("4. Uncertain / Needs manual review:")
+        for u in all_uncertain:
+            lines.append(f"   {u['vehicle_part']} - {u['reason']}")
+
+    report_text = "\n".join(lines)
+
+    entry_insp = db.query(VehicleInspection).filter(
+        VehicleInspection.ticket_id == ticket_id, VehicleInspection.inspection_type == "ENTRY"
+    ).first()
+    exit_insp = db.query(VehicleInspection).filter(
+        VehicleInspection.ticket_id == ticket_id, VehicleInspection.inspection_type == "EXIT"
+    ).first()
+    if exit_insp and exit_insp.status == "in_progress":
+        exit_insp.status = "completed"
+
+    comp_report = DamageComparisonReport(
+        ticket_id=ticket_id,
+        vehicle_id=ticket.vehicle_id,
+        entry_inspection_id=entry_insp.id if entry_insp else None,
+        exit_inspection_id=exit_insp.id if exit_insp else None,
+        overall_status=overall_status,
+        existing_damages_json=json.dumps(all_existing),
+        new_damages_json=json.dumps(all_new),
+        uncertain_items_json=json.dumps(all_uncertain),
+        unchanged_parts_json=json.dumps(unchanged_parts),
+        evidence_pairs_json=json.dumps(evidence_pairs),
+        report_text=report_text,
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(comp_report)
+
+    if all_new:
+        NotificationService.dispatch_security_alert(
+            db,
+            ticket_id=ticket_id,
+            vehicle_id=ticket.vehicle_id,
+            alert_type="damage_detected",
+            severity="high",
+            title=f"POSSIBLE NEW DAMAGE: Vehicle {plate}",
+            description=f"Full EXIT comparison flagged {len(all_new)} possible new damage finding(s).",
+        )
+
+    db.commit()
+    db.refresh(comp_report)
+    return _serialize_comparison_report(comp_report)
+
+
+@router.get("/{ticket_id}/report")
+def get_latest_comparison_report(
+    ticket_id: int,
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Fetch latest automatic DamageComparisonReport for a ticket."""
+    rep = (
+        db.query(DamageComparisonReport)
+        .filter(DamageComparisonReport.ticket_id == ticket_id)
+        .order_by(DamageComparisonReport.created_at.desc(), DamageComparisonReport.id.desc())
+        .first()
+    )
+    if not rep:
+        return {"has_report": False, "ticket_id": ticket_id}
+    return _serialize_comparison_report(rep)
+
+
+@router.post("/{ticket_id}/confirm-report")
+def confirm_comparison_report(
+    ticket_id: int,
+    payload: Optional[dict] = None,
+    current_user: dict = Depends(require_roles(["valet_staff", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Employee reviews and confirms the generated before-and-after DamageComparisonReport."""
+    rep = (
+        db.query(DamageComparisonReport)
+        .filter(DamageComparisonReport.ticket_id == ticket_id)
+        .order_by(DamageComparisonReport.created_at.desc(), DamageComparisonReport.id.desc())
+        .first()
+    )
+    if not rep:
+        raise HTTPException(status_code=404, detail="No damage comparison report generated yet. Run comparison first.")
+
+    user_id = int(current_user["sub"])
+    emp_code = _resolve_employee_code(db, current_user)
+    now = datetime.now(timezone.utc)
+    notes = str((payload or {}).get("notes") or "").strip()
+
+    rep.confirmed_by_user_id = user_id
+    rep.confirmed_by_employee_id = emp_code
+    rep.confirmed_at = now
+    if notes:
+        rep.employee_notes = notes
+
+    exit_insp = db.query(VehicleInspection).filter(
+        VehicleInspection.ticket_id == ticket_id, VehicleInspection.inspection_type == "EXIT"
+    ).first()
+    if exit_insp:
+        exit_insp.status = "confirmed"
+        exit_insp.reviewed_by_user_id = user_id
+        exit_insp.reviewed_at = now
+
+    db.commit()
+    db.refresh(rep)
+
+    NotificationService.log_activity(
+        db,
+        action="INSPECTION_REPORT_CONFIRMED",
+        activity_type="INSPECTION_REPORT",
+        user_id=user_id,
+        entity_type="damage_comparison_report",
+        entity_id=rep.id,
+        details=f"{emp_code} reviewed & confirmed AI Damage Report for ticket #{ticket_id} ({rep.overall_status}).",
+    )
+    return _serialize_comparison_report(rep)
 
 
 @router.post("/{ticket_id}/decision")

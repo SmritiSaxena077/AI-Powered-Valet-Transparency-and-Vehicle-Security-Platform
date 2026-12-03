@@ -1,0 +1,19 @@
+# Dataset specification for 9-class Vehicle Damage Detection (YOLOv8)
+# Compatible with CarDD, VehiDE, or custom annotated valet inspection photos.
+# Place dataset images/labels under backend/datasets/vehicle_damage_yolo/
+
+path: ../../datasets/vehicle_damage_yolo
+train: images/train
+val: images/val
+test: images/test
+
+names:
+  0: scratch
+  1: dent
+  2: crack
+  3: paint_damage
+  4: broken_headlight
+  5: broken_taillight
+  6: bumper_damage
+  7: damaged_mirror
+  8: wheel_damage

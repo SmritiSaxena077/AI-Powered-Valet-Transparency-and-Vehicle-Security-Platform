@@ -191,6 +191,7 @@ class ValetTicket(Base):
     staff = relationship("ValetStaff", back_populates="assigned_tickets", foreign_keys=[staff_id])
     parking_slot = relationship("ParkingSlot", back_populates="tickets")
     images = relationship("VehicleImage", back_populates="ticket", cascade="all, delete-orphan")
+    inspections = relationship("VehicleInspection", back_populates="ticket", cascade="all, delete-orphan")
     damage_reports = relationship("DamageReport", back_populates="ticket", cascade="all, delete-orphan")
     gps_logs = relationship("GpsTracking", back_populates="ticket", cascade="all, delete-orphan")
     security_alerts = relationship("SecurityAlert", back_populates="ticket", cascade="all, delete-orphan")
@@ -202,23 +203,73 @@ class ValetTicket(Base):
     otp_verifications = relationship("OtpVerification", back_populates="ticket", cascade="all, delete-orphan")
 
 
+class VehicleInspection(Base):
+    __tablename__ = "vehicle_inspections"
+
+    id = Column(Integer, primary_key=True, index=True)
+    ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=False, index=True)
+    inspection_type = Column(String(16), nullable=False, index=True)  # ENTRY or EXIT
+    employee_id = Column(String(40), nullable=True)
+    employee_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    status = Column(String(24), default="in_progress")  # in_progress, completed, confirmed
+    quality_summary = Column(Text, nullable=True)
+    reviewed_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    # Relationships
+    ticket = relationship("ValetTicket", back_populates="inspections")
+    images = relationship("VehicleImage", back_populates="inspection")
+
+
 class VehicleImage(Base):
     __tablename__ = "vehicle_images"
 
     id = Column(Integer, primary_key=True, index=True)
     ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="CASCADE"), nullable=False)
     vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=False)
+    inspection_id = Column(Integer, ForeignKey("vehicle_inspections.id", ondelete="SET NULL"), nullable=True, index=True)
+    inspection_type = Column(String(16), default="ENTRY", nullable=True)  # ENTRY, EXIT
     phase = Column(String(30), default="before_parking", nullable=False)  # before_parking / check_in, after_handover / check_out
-    angle = Column(String(30), default="front", nullable=False)     # front, rear, left, right, interior, damage
+    angle = Column(String(40), default="front", nullable=False)     # front, rear, left, right, bonnet_windshield, wheels_tyres, interior, damage
     file_path = Column(String(500), nullable=False)
     storage_backend = Column(String(30), default="local")
+    employee_id = Column(String(40), nullable=True)
+    employee_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    quality_score = Column(Float, nullable=True)
+    quality_status = Column(String(30), nullable=True)  # good, blurry, too_dark, overexposed
+    capture_warnings = Column(Text, nullable=True)
     damage_notes = Column(Text, nullable=True)
     uploaded_at = Column(DateTime, default=datetime.utcnow)
 
     # Relationships
     ticket = relationship("ValetTicket", back_populates="images")
     vehicle = relationship("Vehicle", back_populates="images")
+    inspection = relationship("VehicleInspection", back_populates="images")
     damage_reports = relationship("DamageReport", back_populates="image")
+
+
+class DamageComparisonReport(Base):
+    __tablename__ = "damage_comparison_reports"
+
+    id = Column(Integer, primary_key=True, index=True)
+    ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=False, index=True)
+    entry_inspection_id = Column(Integer, ForeignKey("vehicle_inspections.id", ondelete="SET NULL"), nullable=True)
+    exit_inspection_id = Column(Integer, ForeignKey("vehicle_inspections.id", ondelete="SET NULL"), nullable=True)
+    overall_status = Column(String(45), default="NO NEW DAMAGE DETECTED", nullable=False)
+    existing_damages_json = Column(Text, nullable=True)
+    new_damages_json = Column(Text, nullable=True)
+    uncertain_items_json = Column(Text, nullable=True)
+    unchanged_parts_json = Column(Text, nullable=True)
+    evidence_pairs_json = Column(Text, nullable=True)
+    report_text = Column(Text, nullable=False)
+    confirmed_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    confirmed_by_employee_id = Column(String(40), nullable=True)
+    confirmed_at = Column(DateTime, nullable=True)
+    employee_notes = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
 
 class DamageReport(Base):
@@ -228,13 +279,18 @@ class DamageReport(Base):
     ticket_id = Column(Integer, ForeignKey("valet_tickets.id", ondelete="CASCADE"), nullable=False)
     image_id = Column(Integer, ForeignKey("vehicle_images.id", ondelete="SET NULL"), nullable=True)
     phase = Column(String(20), default="check_in", nullable=False)  # check_in, check_out
-    angle = Column(String(20), default="front")
-    damage_type = Column(String(40), default="scratch")            # scratch, dent, crack, paint_peel
+    angle = Column(String(40), default="front")
+    vehicle_part = Column(String(60), nullable=True, index=True)
+    damage_type = Column(String(40), default="scratch")            # 9 standardized damage categories
     severity = Column(String(20), default="minor")                 # minor, moderate, severe
     confidence_score = Column(Float, default=0.85)
-    bounding_box = Column(Text, nullable=True)                     # JSON string
+    part_confidence = Column(Float, nullable=True)
+    bounding_box = Column(Text, nullable=True)                     # JSON {x, y, w, h}
+    damage_coordinates = Column(Text, nullable=True)               # JSON normalized {x_center, y_center, w_norm, h_norm}
+    segmentation_mask = Column(Text, nullable=True)                # Optional JSON polygon
     is_new_damage = Column(Boolean, default=False)
-    detection_method = Column(String(50), default="YOLOv8_CV_Hybrid")
+    classification_status = Column(String(40), default="EXISTING DAMAGE")  # EXISTING DAMAGE, POSSIBLE NEW DAMAGE, NO NEW DAMAGE DETECTED, UNCERTAIN / NEEDS MANUAL REVIEW
+    detection_method = Column(String(50), default="OPENCV_CV_PIPELINE")
     annotated_image_path = Column(String(255), nullable=True)
     comparison_summary = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)

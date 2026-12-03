@@ -25,7 +25,7 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen> {
   final ImagePicker _picker = ImagePicker();
   String _vehicleType = 'Sedan';
 
-  // Angle -> Local file path captured from real camera
+  // Angle -> Local file path captured from real camera (ENTRY Inspection)
   final Map<String, String> _capturedPhotos = {};
   final List<String> _extraDamagePhotos = [];
   static const List<Map<String, dynamic>> _photoAngles = [
@@ -33,8 +33,10 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen> {
     {'key': 'rear', 'label': 'Rear View', 'required': true},
     {'key': 'left', 'label': 'Left Side', 'required': true},
     {'key': 'right', 'label': 'Right Side', 'required': true},
+    {'key': 'bonnet_windshield', 'label': 'Bonnet & Windshield', 'required': true},
+    {'key': 'wheels_tyres', 'label': 'Wheels & Tyres', 'required': true},
     {'key': 'interior', 'label': 'Interior (Opt.)', 'required': false},
-    {'key': 'damage', 'label': 'Damage / Scratch', 'required': false},
+    {'key': 'damage', 'label': 'Close-Up (Opt.)', 'required': false},
   ];
 
   bool _loadingSlots = true;
@@ -141,19 +143,24 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen> {
 
       final ticketId = ticket['id'] as int;
       int idx = 0;
+      final qualityWarnings = <String>[];
       for (final entry in _capturedPhotos.entries) {
         idx++;
         if (mounted) {
           setState(() {
-            _submitStatus = 'Uploading ${entry.key} photo ($idx/${_capturedPhotos.length})...';
+            _submitStatus = 'Uploading ENTRY ${entry.key} photo ($idx/${_capturedPhotos.length})...';
           });
         }
-        await ApiService.uploadInspectionPhoto(
+        final upRes = await ApiService.uploadInspectionPhoto(
           ticketId: ticketId,
           filePath: entry.value,
           angle: entry.key,
           phase: 'before_parking',
+          inspectionType: 'ENTRY',
         );
+        if (upRes['quality_warning'] != null) {
+          qualityWarnings.add('${entry.key}: ${upRes['quality_warning']}');
+        }
       }
       for (final extraPath in _extraDamagePhotos) {
         await ApiService.uploadInspectionPhoto(
@@ -161,8 +168,13 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen> {
           filePath: extraPath,
           angle: 'damage',
           phase: 'before_parking',
-          damageNotes: 'Extra damage detail captured at check-in',
+          inspectionType: 'ENTRY',
+          damageNotes: 'Extra close-up captured at ENTRY check-in',
         );
+      }
+
+      if (qualityWarnings.isNotEmpty && mounted) {
+        _snack('Saved ENTRY photos. Quality note: ${qualityWarnings.first}');
       }
 
       // Reload complete ticket with images before presenting delivery sheet

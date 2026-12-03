@@ -228,9 +228,15 @@ class VehicleImageOut(BaseModel):
     id: int
     ticket_id: int
     vehicle_id: Optional[int] = None
+    inspection_id: Optional[int] = None
+    inspection_type: Optional[str] = "ENTRY"
     phase: str
     angle: str
     file_path: str
+    employee_id: Optional[str] = None
+    quality_score: Optional[float] = None
+    quality_status: Optional[str] = None
+    capture_warnings: Optional[str] = None
     uploaded_at: datetime
 
     class Config:
@@ -370,10 +376,14 @@ class DamageReportOut(BaseModel):
     ticket_id: int
     phase: str
     angle: Optional[str] = None
+    vehicle_part: Optional[str] = None
     damage_type: str
     severity: str
     confidence_score: float
+    part_confidence: Optional[float] = None
     bounding_box: Optional[str] = None
+    damage_coordinates: Optional[str] = None
+    classification_status: Optional[str] = None
     is_new_damage: bool
     detection_method: str
     annotated_image_path: Optional[str] = None
@@ -386,8 +396,14 @@ class DamageReportOut(BaseModel):
 
 class InspectionComparisonOut(BaseModel):
     ticket_id: int
+    angle: Optional[str] = "front"
+    overall_classification: Optional[str] = None
+    alignment_quality: Optional[str] = None
+    inlier_count: Optional[int] = 0
+    quality_notes: List[str] = []
     pre_existing_damages: List[DamageReportOut]
     new_damages_detected: List[DamageReportOut]
+    uncertain_findings: List[DamageReportOut] = []
     total_new_damages: int
     structural_similarity_score: float
     status: str

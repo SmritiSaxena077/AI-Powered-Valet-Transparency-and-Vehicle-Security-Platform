@@ -29,6 +29,10 @@ from app.models.models import (  # noqa: E402
     OtpVerification, ValetTicket, Vehicle, ParkingZone, ParkingSlot, ArchivedDemoBackup
 )
 from app.routes.retrieval_routes import _hash_otp  # noqa: E402
+from app.ai_models.damage_detection.damage_detection import (  # noqa: E402
+    VehicleDamageDetector, STANDARD_DAMAGE_CATEGORIES
+)
+from app.ai_models.damage_detection.part_localization import STANDARD_VEHICLE_PARTS  # noqa: E402
 
 
 def _make_jpeg_bytes(color=(30, 100, 200)) -> bytes:
@@ -205,16 +209,42 @@ def run_all_tests():
     pub_token = ticket["public_access_token"]
     assert pub_token and len(pub_token) >= 20
 
-    # TC 5: Staff captures multiple Before Parking photos
-    for ang in ("front", "rear", "left", "right"):
+    # TC 5: Staff captures all 6 required ENTRY photos (Phase 1)
+    # Also verify Phase 2: clean uniform image returns 0 fake damages, while synthetic scratch triggers real detection
+    from PIL import ImageDraw
+    det_check = VehicleDamageDetector()
+    clean_p = os.path.join(_tmp_dir, "clean_panel.jpg")
+    Image.new("RGB", (320, 240), color=(90, 120, 160)).save(clean_p)
+    clean_res, _, det_mode = det_check.detect_damages(clean_p, angle="left")
+    assert clean_res == [], f"Expected 0 damages on uniform image, got {clean_res}"
+    assert det_mode == "OPENCV_CV_PIPELINE"
+
+    scratch_img = Image.new("RGB", (320, 240), color=(90, 120, 160))
+    ImageDraw.Draw(scratch_img).line([(60, 120), (240, 128)], fill=(235, 240, 245), width=4)
+    scratch_p = os.path.join(_tmp_dir, "scratch_panel.jpg")
+    scratch_img.save(scratch_p)
+    sc_res, sc_ann, _ = det_check.detect_damages(scratch_p, angle="left")
+    assert len(sc_res) >= 1 and os.path.exists(sc_ann)
+    assert sc_res[0]["damage_type"] in STANDARD_DAMAGE_CATEGORIES
+    assert sc_res[0]["vehicle_part"] in STANDARD_VEHICLE_PARTS
+    assert sc_res[0]["part_confidence"] is not None
+    assert "damage_coordinates" in sc_res[0] and 0.0 <= sc_res[0]["confidence_score"] <= 1.0
+
+    entry_img_ids = []
+    for ang in ("front", "rear", "left", "right", "bonnet_windshield", "wheels_tyres"):
         up = client.post(
             f"/api/inspection/upload/{ticket_id}",
             headers=staff_hdr,
-            data={"phase": "before_parking", "angle": ang},
+            data={"phase": "before_parking", "inspection_type": "ENTRY", "angle": ang},
             files={"file": (f"{ang}.jpg", _make_jpeg_bytes(), "image/jpeg")},
         )
         assert up.status_code == 200, up.text
-        assert up.json()["vehicle_id"] == vehicle_id
+        up_json = up.json()
+        assert up_json["vehicle_id"] == vehicle_id
+        assert up_json["inspection_type"] == "ENTRY"
+        assert up_json["employee_id"] == "EMP-101"
+        assert up_json["quality_score"] is not None
+        entry_img_ids.append(up_json["image_id"])
         assert up.json()["phase"] == "before_parking"
 
     # TC 7: Customer receives digital ticket link using unguessable token
@@ -320,17 +350,89 @@ def run_all_tests():
     receipt = client.get(f"/receipt/{pub_token}")
     assert receipt.status_code == 200 and "INR 118.00" in receipt.text
 
-    # TC 18 (part 1): Capture After Handover photo (same vehicle_id, does not replace before_parking)
+    # TC 18 (part 1): Capture After Handover (EXIT) photo -> preserves ENTRY photos & blocks deletion of locked ENTRY evidence
     up_after = client.post(
         f"/api/inspection/upload/{ticket_id}",
         headers=staff_hdr,
-        data={"phase": "after_handover", "angle": "front"},
+        data={"phase": "after_handover", "inspection_type": "EXIT", "angle": "front"},
         files={"file": ("after_front.jpg", _make_jpeg_bytes((220, 40, 40)), "image/jpeg")},
     )
-    assert up_after.status_code == 200
+    assert up_after.status_code == 200 and up_after.json()["inspection_type"] == "EXIT"
+    assert client.delete(f"/api/inspection/image/{entry_img_ids[0]}", headers=staff_hdr).status_code == 400
     insp = client.get(f"/api/inspection/ticket/{ticket_id}", headers=staff_hdr).json()
-    assert len(insp["before_parking_photos"]) == 4 and len(insp["after_handover_photos"]) == 1
-    assert len(insp["side_by_side_comparison"]) >= 1
+    assert len(insp["before_parking_photos"]) == 6 and len(insp["after_handover_photos"]) == 1
+    assert insp["entry_inspection"]["employee_id"] == "EMP-101"
+    assert insp["exit_inspection"]["inspection_type"] == "EXIT"
+    assert insp["missing_entry_angles"] == []
+    assert len(insp["missing_exit_angles"]) == 5
+    assert len(insp["side_by_side_comparison"]) == 6
+
+    # Phase 4 comparison verification:
+    # A) Severely blurry / blank photos -> UNCERTAIN / NEEDS MANUAL REVIEW (never fake claim)
+    from app.ai_models.damage_detection.image_processing import VehicleImageComparator
+    comp_engine = VehicleImageComparator(det_check)
+    clean_dark_p = os.path.join(_tmp_dir, "clean_dark_panel.jpg")
+    Image.new("RGB", (320, 240), color=(65, 92, 128)).save(clean_dark_p)
+    cmp_blur = comp_engine.compare_checkin_checkout(clean_p, clean_dark_p, ticket_id=ticket_id, angle="rear")
+    assert cmp_blur["total_new_damages"] == 0
+    assert cmp_blur["overall_classification"] == "UNCERTAIN / NEEDS MANUAL REVIEW", cmp_blur
+
+    # B) Sharp clean car silhouette with shadow/lighting shift -> NO NEW DAMAGE DETECTED
+    sharp_in = Image.new("RGB", (320, 240), color=(90, 120, 160))
+    sharp_out = Image.new("RGB", (320, 240), color=(68, 92, 124))
+    # Draw smooth full-width body horizon + textured border corners (sharpness > 20, not localized damage)
+    for im, col_top, col_bot in ((sharp_in, (110, 140, 180), (70, 95, 130)), (sharp_out, (86, 110, 142), (52, 74, 102))):
+        dr = ImageDraw.Draw(im)
+        dr.rectangle([(0, 0), (320, 75)], fill=col_top)
+        dr.rectangle([(0, 76), (320, 155)], fill=(max(10, col_bot[0] - 25), max(10, col_bot[1] - 25), max(10, col_bot[2] - 25)))
+        dr.rectangle([(0, 156), (320, 240)], fill=col_bot)
+        dr.rectangle([(60, 165), (260, 225)], fill=(min(255, col_top[0] + 25), min(255, col_top[1] + 25), min(255, col_top[2] + 25)))
+    sharp_in_p = os.path.join(_tmp_dir, "sharp_clean_in.jpg")
+    sharp_out_p = os.path.join(_tmp_dir, "sharp_clean_out.jpg")
+    sharp_in.save(sharp_in_p)
+    sharp_out.save(sharp_out_p)
+    cmp_clean = comp_engine.compare_checkin_checkout(sharp_in_p, sharp_out_p, ticket_id=ticket_id, angle="rear")
+    assert cmp_clean["total_new_damages"] == 0
+    assert cmp_clean["overall_classification"] == "NO NEW DAMAGE DETECTED", cmp_clean
+
+    # C) Unchanged pre-existing scratch in BOTH Entry and Exit -> EXISTING DAMAGE (not new)
+    cmp_existing = comp_engine.compare_checkin_checkout(scratch_p, scratch_p, ticket_id=ticket_id, angle="left")
+    assert cmp_existing["total_new_damages"] == 0
+    assert cmp_existing["overall_classification"] == "EXISTING DAMAGE", cmp_existing
+
+    # C) Clean Entry vs scratched Exit via API /api/inspection/compare/{ticket_id} -> POSSIBLE NEW DAMAGE + SecurityAlert
+    with open(scratch_p, "rb") as _sf:
+        up_exit_scratch = client.post(
+            f"/api/inspection/upload/{ticket_id}",
+            headers=staff_hdr,
+            data={"phase": "after_handover", "inspection_type": "EXIT", "angle": "rear"},
+            files={"file": ("exit_scratch.jpg", _sf, "image/jpeg")},
+        )
+    assert up_exit_scratch.status_code == 200
+    cmp_api = client.post(f"/api/inspection/compare/{ticket_id}", headers=staff_hdr, data={"angle": "rear"})
+    assert cmp_api.status_code == 200, cmp_api.text
+    cmp_j = cmp_api.json()
+    assert cmp_j["total_new_damages"] >= 1 and cmp_j["overall_classification"] == "POSSIBLE NEW DAMAGE"
+    assert cmp_j["new_damages_detected"][0]["vehicle_part"] in STANDARD_VEHICLE_PARTS
+
+    # Phase 6 verification: full multi-angle comparison report + employee review & confirmation
+    full_rep = client.post(f"/api/inspection/compare-all/{ticket_id}", headers=staff_hdr)
+    assert full_rep.status_code == 200, full_rep.text
+    rep_json = full_rep.json()
+    assert "VEHICLE DAMAGE COMPARISON" in rep_json["report_text"]
+    assert "ENTRY INSPECTION:" in rep_json["report_text"]
+    assert "EXIT INSPECTION:" in rep_json["report_text"]
+    assert "COMPARISON RESULT:" in rep_json["report_text"]
+    assert len(rep_json["possible_new_damages"]) >= 1
+    assert rep_json["confirmed"] is False
+
+    get_rep = client.get(f"/api/inspection/{ticket_id}/report", headers=staff_hdr)
+    assert get_rep.status_code == 200 and get_rep.json()["has_report"] is True
+
+    conf_rep = client.post(f"/api/inspection/{ticket_id}/confirm-report", headers=staff_hdr, json={"notes": "Reviewed with guest at exit"})
+    assert conf_rep.status_code == 200, conf_rep.text
+    assert conf_rep.json()["confirmed"] is True
+    assert conf_rep.json()["confirmed_by_employee_id"] == "EMP-101"
 
     # 6) Confirm unauthorized/unauthenticated users CANNOT verify handovers or finalize before OTP verification
     assert client.post(f"/api/retrieval/ticket/{ticket_id}/verify-otp", json={"otp_code": otp2}).status_code == 401

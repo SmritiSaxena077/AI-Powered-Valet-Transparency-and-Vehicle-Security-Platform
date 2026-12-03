@@ -27,8 +27,10 @@ ALTER TABLE public.parking_zones ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.parking_floors ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.parking_slots ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.valet_tickets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.vehicle_inspections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vehicle_images ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.damage_reports ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.damage_comparison_reports ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.gps_tracking ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.security_alerts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.retrieval_requests ENABLE ROW LEVEL SECURITY;
@@ -130,8 +132,20 @@ CREATE POLICY ops_access_tickets ON public.valet_tickets
   USING (public.current_app_role() IN ('super_admin', 'valet_staff'))
   WITH CHECK (public.current_app_role() IN ('super_admin', 'valet_staff'));
 
+DROP POLICY IF EXISTS ops_access_vehicle_inspections ON public.vehicle_inspections;
+CREATE POLICY ops_access_vehicle_inspections ON public.vehicle_inspections
+  FOR ALL TO authenticated
+  USING (public.current_app_role() IN ('super_admin', 'valet_staff'))
+  WITH CHECK (public.current_app_role() IN ('super_admin', 'valet_staff'));
+
 DROP POLICY IF EXISTS ops_access_images ON public.vehicle_images;
 CREATE POLICY ops_access_images ON public.vehicle_images
+  FOR ALL TO authenticated
+  USING (public.current_app_role() IN ('super_admin', 'valet_staff'))
+  WITH CHECK (public.current_app_role() IN ('super_admin', 'valet_staff'));
+
+DROP POLICY IF EXISTS ops_access_comparison_reports ON public.damage_comparison_reports;
+CREATE POLICY ops_access_comparison_reports ON public.damage_comparison_reports
   FOR ALL TO authenticated
   USING (public.current_app_role() IN ('super_admin', 'valet_staff'))
   WITH CHECK (public.current_app_role() IN ('super_admin', 'valet_staff'));

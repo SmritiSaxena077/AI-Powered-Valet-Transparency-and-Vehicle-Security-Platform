@@ -183,6 +183,7 @@ class ApiService {
     required String filePath,
     required String angle,
     String phase = 'before_parking',
+    String? inspectionType,
     String? damageNotes,
   }) async {
     final uri = Uri.parse('${ApiConfig.baseUrl}/inspection/upload/$ticketId');
@@ -192,6 +193,7 @@ class ApiService {
     }
     req.fields['phase'] = phase;
     req.fields['angle'] = angle;
+    req.fields['inspection_type'] = inspectionType ?? (phase == 'after_handover' ? 'EXIT' : 'ENTRY');
     if (damageNotes != null && damageNotes.trim().isNotEmpty) {
       req.fields['damage_notes'] = damageNotes.trim();
     }
@@ -207,6 +209,22 @@ class ApiService {
 
   static Future<Map<String, dynamic>> getInspectionReport(int ticketId) async {
     return Map<String, dynamic>.from(await get('/inspection/ticket/$ticketId'));
+  }
+
+  static Future<Map<String, dynamic>> runFullDamageComparison(int ticketId) async {
+    return Map<String, dynamic>.from(await post('/inspection/compare-all/$ticketId'));
+  }
+
+  static Future<Map<String, dynamic>> getDamageComparisonReport(int ticketId) async {
+    return Map<String, dynamic>.from(await get('/inspection/$ticketId/report'));
+  }
+
+  static Future<Map<String, dynamic>> confirmDamageComparisonReport(int ticketId, {String? notes}) async {
+    return Map<String, dynamic>.from(
+      await post('/inspection/$ticketId/confirm-report', body: {
+        if (notes != null && notes.trim().isNotEmpty) 'notes': notes.trim(),
+      }),
+    );
   }
 
   static Future<List<dynamic>> getTickets({

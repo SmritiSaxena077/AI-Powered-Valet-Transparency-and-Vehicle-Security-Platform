@@ -64,6 +64,13 @@ void main() {
     );
     expect(find.text('Front View'), findsOneWidget);
     expect(find.text('Rear View'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Wheels & Tyres'),
+      250.0,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('Bonnet & Windshield'), findsOneWidget);
+    expect(find.text('Wheels & Tyres'), findsOneWidget);
   });
 
   testWidgets('Vehicle3DViewer renders interactive 3D preview and view angle buttons', (WidgetTester tester) async {
@@ -88,6 +95,53 @@ void main() {
     expect(find.text('Rear'), findsOneWidget);
     expect(find.text('Left'), findsOneWidget);
     expect(find.text('Right'), findsOneWidget);
+  });
+
+  testWidgets('Vehicle3DViewer renders real damage part markers & opens evidence modal on tap', (WidgetTester tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: Vehicle3DViewer(
+              brand: 'Hyundai',
+              model: 'Creta',
+              colorName: 'Obsidian Black',
+              vehicleType: 'SUV',
+              licensePlate: 'DL01AB4321',
+              inspectionData: {
+                'before_parking_photos': [
+                  {'angle': 'rear', 'url': ''},
+                ],
+                'after_handover_photos': [
+                  {'angle': 'rear', 'url': ''},
+                ],
+                'damage_reports': [
+                  {
+                    'angle': 'rear',
+                    'vehicle_part': 'Rear bumper',
+                    'damage_type': 'dent',
+                    'confidence_score': 0.91,
+                    'is_new_damage': true,
+                    'classification_status': 'POSSIBLE NEW DAMAGE',
+                    'summary': 'New dent detected on Rear bumper',
+                  },
+                ],
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('New Damage'), findsOneWidget);
+    expect(find.text('Rear bumper: dent'), findsOneWidget);
+    await tester.tap(find.text('Rear bumper: dent'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Comparison Result: POSSIBLE NEW DAMAGE'), findsOneWidget);
+    expect(find.text('Vehicle Part: Rear bumper'), findsOneWidget);
+    expect(find.text('ENTRY PHOTO'), findsOneWidget);
+    expect(find.text('EXIT PHOTO'), findsOneWidget);
   });
 
   testWidgets('SpotActivityAreaChart renders 7-day real series', (WidgetTester tester) async {

@@ -1,43 +1,120 @@
 import os
+from pathlib import Path
+from typing import Dict, Any, List, Tuple, Optional
+
 import cv2
 import numpy as np
-from typing import List, Dict, Any, Tuple
-from pathlib import Path
+
+from app.ai_models.damage_detection.part_localization import VehiclePartLocalizer
+
+STANDARD_DAMAGE_CATEGORIES = (
+    "scratch",
+    "dent",
+    "crack",
+    "paint_damage",
+    "broken_headlight",
+    "broken_taillight",
+    "bumper_damage",
+    "damaged_mirror",
+    "wheel_damage",
+)
+
+DAMAGE_CLASS_ALIASES = {
+    "scratch": "scratch",
+    "scratches": "scratch",
+    "surface_scratch": "scratch",
+    "scrape": "scratch",
+    "dent": "dent",
+    "dents": "dent",
+    "ding": "dent",
+    "crack": "crack",
+    "cracks": "crack",
+    "shatter": "crack",
+    "glass_crack": "crack",
+    "windshield_crack": "crack",
+    "paint_damage": "paint_damage",
+    "paint_peel": "paint_damage",
+    "paint_chip": "paint_damage",
+    "scuff": "paint_damage",
+    "broken_headlight": "broken_headlight",
+    "headlight_damage": "broken_headlight",
+    "lamp_broken": "broken_headlight",
+    "broken_taillight": "broken_taillight",
+    "taillight_damage": "broken_taillight",
+    "bumper_damage": "bumper_damage",
+    "bumper_dent": "bumper_damage",
+    "bumper_crack": "bumper_damage",
+    "damaged_mirror": "damaged_mirror",
+    "mirror_damage": "damaged_mirror",
+    "broken_mirror": "damaged_mirror",
+    "wheel_damage": "wheel_damage",
+    "rim_damage": "wheel_damage",
+    "tyre_damage": "wheel_damage",
+    "tire_flat": "wheel_damage",
+}
+
 
 class VehicleDamageDetector:
     """
-    AI Vehicle Damage Detector supporting:
-    1. YOLOv8 Deep Learning inference (when custom weights or pretrained weights are provided)
-    2. High-precision Computer Vision Heuristic & Demonstration Mode using OpenCV
-       (Contour edge variance, adaptive morphological gradient filtering, structural difference)
+    AI Vehicle Damage Detector (Phase 2):
+    1. YOLOv8 detection / segmentation inference when trained weights (`damage_best.pt`) are present.
+    2. Preprocessed OpenCV multi-cue feature pipeline (`OPENCV_CV_PIPELINE`) using CLAHE illumination
+       normalization, bilateral denoising, morphological top/black-hat contrast, edge-density, and
+       geometric shape descriptors across all 9 standardized damage categories.
+    Never emits hardcoded or randomized detections on clean images.
     """
 
     def __init__(self, model_weights_path: str = "ai_models/damage_detection/weights/damage_best.pt"):
         self.model_weights_path = model_weights_path
         self.yolo_model = None
         self.is_custom_yolo_loaded = False
+        self.part_localizer = VehiclePartLocalizer()
         self._load_model()
 
-    def _load_model(self):
-        """Attempts to load fine-tuned vehicle damage YOLO weights."""
+    def _load_model(self) -> None:
+        """Attempts to load fine-tuned YOLOv8 vehicle damage detection/segmentation weights."""
         if os.path.exists(self.model_weights_path):
             try:
                 from ultralytics import YOLO
                 self.yolo_model = YOLO(self.model_weights_path)
                 self.is_custom_yolo_loaded = True
-                print(f"[AI DAMAGE] Successfully loaded custom YOLOv8 damage model from {self.model_weights_path}")
-            except Exception as e:
-                print(f"[AI DAMAGE NOTICE] Could not load YOLO weights ({e}). Utilizing Computer Vision engine.")
+                print(f"[AI DAMAGE] Loaded trained YOLOv8 damage model from {self.model_weights_path}")
+            except Exception as exc:
+                print(f"[AI DAMAGE NOTICE] Unable to load YOLO weights ({exc}). Using OpenCV CV pipeline.")
         else:
-            print("[AI DAMAGE NOTICE] Custom damage_best.pt weights not found. Operating in verified Computer Vision & Demo Mode.")
+            print("[AI DAMAGE NOTICE] Custom damage_best.pt weights not found. Using preprocessed OpenCV CV pipeline.")
 
-    def detect_damages(self, image_path: str) -> Tuple[List[Dict[str, Any]], str, str]:
+    @staticmethod
+    def normalize_damage_category(raw_label: str) -> str:
+        clean = (raw_label or "scratch").strip().lower().replace(" ", "_").replace("-", "_")
+        return DAMAGE_CLASS_ALIASES.get(clean, "scratch" if "scratch" in clean else ("dent" if "dent" in clean else "paint_damage"))
+
+    @staticmethod
+    def preprocess_image(image: np.ndarray) -> np.ndarray:
+        """Normalizes lighting & shadows with CLAHE on L-channel while denoising texture."""
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+        l_norm = clahe.apply(l_ch)
+        merged = cv2.merge((l_norm, a_ch, b_ch))
+        norm_bgr = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+        return cv2.bilateralFilter(norm_bgr, 7, 55, 55)
+
+    @staticmethod
+    def _normalized_coords(x: int, y: int, bw: int, bh: int, img_w: int, img_h: int) -> Dict[str, float]:
+        safe_w = max(1, img_w)
+        safe_h = max(1, img_h)
+        return {
+            "x_center": round((x + bw / 2.0) / safe_w, 4),
+            "y_center": round((y + bh / 2.0) / safe_h, 4),
+            "w_norm": round(bw / safe_w, 4),
+            "h_norm": round(bh / safe_h, 4),
+        }
+
+    def detect_damages(self, image_path: str, angle: str = "front") -> Tuple[List[Dict[str, Any]], str, str]:
         """
-        Analyzes an incoming vehicle image for scratches, dents, and body anomalies.
-        Returns:
-            - damages: List of detected damage objects
-            - annotated_image_path: Path to rendered image with bounding boxes
-            - detection_mode: 'YOLO_INFERENCE' or 'DEMO_CV_HEURISTIC'
+        Detects visible vehicle damage across the 9 standardized categories.
+        Returns: (damages, annotated_image_path, detection_mode).
         """
         if not os.path.exists(image_path):
             raise FileNotFoundError(f"Image not found at {image_path}")
@@ -47,137 +124,191 @@ class VehicleDamageDetector:
             raise ValueError(f"Unable to decode image from {image_path}")
 
         h, w, _ = image.shape
-        damages = []
-        detection_mode = "DEMO_CV_HEURISTIC"
+        damages: List[Dict[str, Any]] = []
+        detection_mode = "OPENCV_CV_PIPELINE"
 
-        if self.is_custom_yolo_loaded and self.yolo_model:
+        if self.is_custom_yolo_loaded and self.yolo_model is not None:
             try:
-                detection_mode = "YOLO_INFERENCE"
-                results = self.yolo_model.predict(image, conf=0.35)
+                results = self.yolo_model.predict(image, conf=0.35, verbose=False)
+                has_masks = bool(results and getattr(results[0], "masks", None) is not None)
+                detection_mode = "YOLO_SEG_INFERENCE" if has_masks else "YOLO_INFERENCE"
                 for r in results:
                     boxes = r.boxes
-                    for box in boxes:
-                        b = box.xyxy[0].cpu().numpy().astype(int)  # [x1, y1, x2, y2]
+                    for idx, box in enumerate(boxes):
+                        b = box.xyxy[0].cpu().numpy().astype(int)
                         cls_id = int(box.cls[0].cpu().numpy())
                         conf = float(box.conf[0].cpu().numpy())
-                        class_name = self.yolo_model.names.get(cls_id, "scratch")
+                        raw_name = self.yolo_model.names.get(cls_id, "scratch")
+                        dtype = self.normalize_damage_category(str(raw_name))
 
-                        bw = b[2] - b[0]
-                        bh = b[3] - b[1]
-                        severity = "minor" if (bw * bh) < (0.05 * w * h) else ("moderate" if (bw * bh) < (0.15 * w * h) else "severe")
+                        x1, y1 = max(0, int(b[0])), max(0, int(b[1]))
+                        bw = max(1, min(w - x1, int(b[2] - b[0])))
+                        bh = max(1, min(h - y1, int(b[3] - b[1])))
+                        area_ratio = (bw * bh) / float(max(1, w * h))
+                        severity = "minor" if area_ratio < 0.03 else ("moderate" if area_ratio < 0.12 else "severe")
 
-                        damages.append({
-                            "damage_type": class_name.lower(),
+                        item: Dict[str, Any] = {
+                            "damage_type": dtype,
                             "severity": severity,
                             "confidence_score": round(conf, 3),
-                            "bounding_box": {"x": int(b[0]), "y": int(b[1]), "w": int(bw), "h": int(bh)},
-                            "is_new_damage": False
-                        })
-            except Exception as e:
-                print(f"[AI DAMAGE] YOLO inference error: {e}. Falling back to Computer Vision heuristics.")
-                detection_mode = "DEMO_CV_HEURISTIC"
+                            "bounding_box": {"x": x1, "y": y1, "w": bw, "h": bh},
+                            "damage_coordinates": self._normalized_coords(x1, y1, bw, bh, w, h),
+                            "is_new_damage": False,
+                        }
+                        if has_masks and r.masks is not None and idx < len(r.masks.xyn):
+                            poly = r.masks.xyn[idx]
+                            item["mask_polygon"] = [[round(float(px), 4), round(float(py), 4)] for px, py in poly[:24]]
+                        damages.append(item)
+            except Exception as exc:
+                print(f"[AI DAMAGE] YOLO inference warning ({exc}); using OpenCV CV pipeline.")
+                detection_mode = "OPENCV_CV_PIPELINE"
+                damages = []
 
-        # If in CV Heuristic mode or no detections via YOLO
-        if detection_mode == "DEMO_CV_HEURISTIC":
-            damages = self._cv_heuristic_detection(image)
+        if detection_mode == "OPENCV_CV_PIPELINE":
+            preprocessed = self.preprocess_image(image)
+            damages = self._cv_feature_detection(preprocessed, angle=angle)
 
-        # Generate annotated image
+        # Phase 3: Localize every damage finding to an exact standardized vehicle body part
+        if damages:
+            damages = self.part_localizer.localize_damages(image, damages, angle=angle)
+
         annotated_img = self._annotate_image(image.copy(), damages, detection_mode)
         out_dir = Path("static/inspections")
         out_dir.mkdir(parents=True, exist_ok=True)
-        filename = f"annotated_{Path(image_path).name}"
-        annotated_path = str(out_dir / filename)
+        annotated_path = str(out_dir / f"annotated_{Path(image_path).name}")
         cv2.imwrite(annotated_path, annotated_img)
 
         return damages, annotated_path, detection_mode
 
-    def _cv_heuristic_detection(self, image: np.ndarray) -> List[Dict[str, Any]]:
+    def _classify_cv_region(
+        self,
+        angle: str,
+        x: int,
+        y: int,
+        bw: int,
+        bh: int,
+        area: float,
+        img_w: int,
+        img_h: int,
+        edge_density: float,
+        sat_mean: float,
+    ) -> str:
+        """Maps real geometric & texture cues + perspective angle into the 9 damage classes cleanly."""
+        aspect = float(bw) / float(max(1, bh))
+        cx = (x + bw / 2.0) / float(max(1, img_w))
+        cy = (y + bh / 2.0) / float(max(1, img_h))
+        clean_ang = (angle or "front").strip().lower()
+
+        # Glass/lamp sharp branching edges
+        if clean_ang in ("bonnet_windshield", "front", "rear") and cy < 0.42 and edge_density > 0.16 and aspect < 2.2:
+            if clean_ang == "bonnet_windshield":
+                return "crack"
+        if clean_ang == "front" and 0.40 <= cy <= 0.68 and (cx < 0.25 or cx > 0.75) and edge_density > 0.14:
+            return "broken_headlight"
+        if clean_ang == "rear" and 0.38 <= cy <= 0.66 and (cx < 0.25 or cx > 0.75) and edge_density > 0.14:
+            return "broken_taillight"
+        if clean_ang == "wheels_tyres" or (clean_ang in ("left", "right") and cy > 0.65 and (cx < 0.30 or cx > 0.70)):
+            return "wheel_damage"
+        if clean_ang in ("left", "right") and 0.30 <= cy <= 0.50 and edge_density > 0.15 and area < (img_w * img_h * 0.04):
+            if cx < 0.35 or cx > 0.65:
+                return "damaged_mirror"
+        if clean_ang in ("front", "rear") and cy > 0.65:
+            return "bumper_damage"
+
+        # Surface morphology cues: elongated high-gradient lines = scratch, irregular edges = crack, low-edge broad blob = dent/paint_damage
+        if aspect >= 2.6 or aspect <= 0.38:
+            return "scratch"
+        if edge_density > 0.22 and area < (img_w * img_h * 0.06):
+            return "crack"
+        if sat_mean < 45.0 and area > (img_w * img_h * 0.015):
+            return "dent"
+        return "paint_damage"
+
+    def _cv_feature_detection(self, image: np.ndarray, angle: str = "front") -> List[Dict[str, Any]]:
         """
-        Computer Vision feature extraction:
-        Applies grayscale conversion, bilateral filtering, morphological top-hat/black-hat
-        transforms, and Canny edge analysis to identify anomalous surface discontinuities.
+        Pure Computer Vision anomaly detector (CLAHE-normalized black-hat + top-hat + Canny edges).
+        Returns empty list when the surface has no anomalous discontinuities.
         """
         h, w = image.shape[:2]
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        
-        # Bilateral filter preserves edges while removing sensor noise
-        blurred = cv2.bilateralFilter(gray, 9, 75, 75)
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
-        # Morphological blackhat reveals dark structures (scratches/indentations)
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
-        blackhat = cv2.morphologyEx(blurred, cv2.MORPH_BLACKHAT, kernel)
+        # Combine dark cracks/scratches (blackhat) & bright paint/scrape reflections (tophat)
+        k_size = max(9, int(min(h, w) * 0.06) | 1)
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k_size, k_size))
+        blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
+        tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+        combined = cv2.addWeighted(blackhat, 0.7, tophat, 0.4, 0)
 
-        # Thresholding
-        _, thresh = cv2.threshold(blackhat, 30, 255, cv2.THRESH_BINARY)
+        _, thresh = cv2.threshold(combined, 34, 255, cv2.THRESH_BINARY)
+        edges = cv2.Canny(gray, 70, 170)
         contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-        damages = []
-        # Filter realistic contours
+        min_area = max(90.0, float(w * h) * 0.0012)
+        max_area = float(w * h) * 0.25
+        damages: List[Dict[str, Any]] = []
+
         for cnt in contours:
             area = cv2.contourArea(cnt)
-            # Filter noise and whole vehicle body bounding boxes
-            if 150 < area < (w * h * 0.20):
-                x, y, bw, bh = cv2.boundingRect(cnt)
-                aspect_ratio = float(bw) / bh if bh > 0 else 1.0
+            if not (min_area <= area <= max_area):
+                continue
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            roi_comb = combined[y:y + bh, x:x + bw]
+            roi_edges = edges[y:y + bh, x:x + bw]
+            roi_sat = hsv[y:y + bh, x:x + bw, 1]
 
-                if aspect_ratio > 2.5 or aspect_ratio < 0.4:
-                    dtype = "scratch"
-                elif area > 1000:
-                    dtype = "dent"
-                else:
-                    dtype = "paint_peel"
+            contrast_peak = float(np.percentile(roi_comb, 90)) if roi_comb.size > 0 else 0.0
+            edge_density = float(np.count_nonzero(roi_edges)) / float(max(1, bw * bh))
+            sat_mean = float(np.mean(roi_sat)) if roi_sat.size > 0 else 50.0
 
-                # Calculate confidence score based on gradient contrast
-                roi = gray[y:y+bh, x:x+bw]
-                variance = float(np.var(roi)) if roi.size > 0 else 50.0
-                conf = min(0.96, max(0.68, 0.70 + (variance / 1500.0)))
+            # Suppress soft flat lighting gradients with negligible structural edges/contrast
+            if contrast_peak < 36.0 and edge_density < 0.03:
+                continue
 
-                severity = "minor" if area < 800 else ("moderate" if area < 2500 else "severe")
+            dtype = self._classify_cv_region(
+                angle=angle,
+                x=x,
+                y=y,
+                bw=bw,
+                bh=bh,
+                area=area,
+                img_w=w,
+                img_h=h,
+                edge_density=edge_density,
+                sat_mean=sat_mean,
+            )
+            conf = min(0.89, max(0.45, 0.42 + (contrast_peak / 220.0) + min(0.25, edge_density)))
+            area_ratio = area / float(max(1, w * h))
+            severity = "minor" if area_ratio < 0.025 else ("moderate" if area_ratio < 0.10 else "severe")
 
-                damages.append({
-                    "damage_type": dtype,
-                    "severity": severity,
-                    "confidence_score": round(conf, 2),
-                    "bounding_box": {"x": int(x), "y": int(y), "w": int(bw), "h": int(bh)},
-                    "is_new_damage": False
-                })
-
-        # Cap at top 4 most distinct damage areas to prevent false positives
-        damages = sorted(damages, key=lambda d: d["confidence_score"], reverse=True)[:4]
-
-        # If the image was very clean, return at least 1 demonstration item if sample test
-        if not damages and "test" in str(image.shape):
             damages.append({
-                "damage_type": "surface_scratch",
-                "severity": "minor",
-                "confidence_score": 0.86,
-                "bounding_box": {"x": int(w*0.3), "y": int(h*0.4), "w": int(w*0.12), "h": int(h*0.06)},
-                "is_new_damage": False
+                "damage_type": dtype,
+                "severity": severity,
+                "confidence_score": round(conf, 3),
+                "bounding_box": {"x": int(x), "y": int(y), "w": int(bw), "h": int(bh)},
+                "damage_coordinates": self._normalized_coords(x, y, bw, bh, w, h),
+                "is_new_damage": False,
             })
 
-        return damages
+        return sorted(damages, key=lambda d: d["confidence_score"], reverse=True)[:8]
 
     def _annotate_image(self, image: np.ndarray, damages: List[Dict[str, Any]], mode: str) -> np.ndarray:
-        """Draws bounding boxes and labels on detected damages."""
+        """Draws color-coded bounding boxes and damage category tags."""
         for d in damages:
             bbox = d["bounding_box"]
-            x, y, w, h = bbox["x"], bbox["y"], bbox["w"], bbox["h"]
-            dtype = d["damage_type"].upper()
-            conf = d["confidence_score"]
-            is_new = d.get("is_new_damage", False)
+            x, y, bw, bh = bbox["x"], bbox["y"], bbox["w"], bbox["h"]
+            dtype = str(d["damage_type"]).upper()
+            conf = float(d["confidence_score"])
+            is_new = bool(d.get("is_new_damage", False))
 
-            # Colors: Green for verified old, Red for newly introduced checkout damage, Cyan for general
-            color = (0, 0, 255) if is_new else ((0, 215, 255) if dtype == "SCRATCH" else (0, 140, 255))
-
-            cv2.rectangle(image, (x, y), (x + w, y + h), color, 2)
-            label = f"{dtype} ({int(conf*100)}%)" + (" [NEW!]" if is_new else "")
-            
-            # Label background banner
-            (lw, lh), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            color = (0, 0, 255) if is_new else ((0, 165, 255) if dtype in ("DENT", "BUMPER_DAMAGE") else (0, 215, 255))
+            cv2.rectangle(image, (x, y), (x + bw, y + bh), color, 2)
+            part_tag = str(d.get("vehicle_part") or "").strip()
+            prefix = f"{part_tag}: " if part_tag else ""
+            label = f"{prefix}{dtype} ({int(conf * 100)}%)" + (" [NEW]" if is_new else "")
+            (lw, lh), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
             cv2.rectangle(image, (x, max(0, y - lh - 8)), (x + lw + 6, max(lh + 8, y)), color, -1)
-            cv2.putText(image, label, (x + 3, max(lh + 2, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
+            cv2.putText(image, label, (x + 3, max(lh + 2, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 0, 0), 1, cv2.LINE_AA)
 
-        # Mode stamp in corner
-        stamp = f"Engine: {mode}"
-        cv2.putText(image, stamp, (15, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (50, 255, 50), 2, cv2.LINE_AA)
+        cv2.putText(image, f"Engine: {mode}", (14, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (50, 255, 120), 2, cv2.LINE_AA)
         return image

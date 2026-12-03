@@ -1,0 +1,24 @@
+# Dataset specification for 16-class Vehicle Body Part Segmentation (YOLOv8-seg)
+# Export weights to backend/ai_models/damage_detection/weights/parts_best.pt
+
+path: ../../datasets/vehicle_parts_yolo
+train: images/train
+val: images/val
+
+names:
+  0: front_bumper
+  1: rear_bumper
+  2: left_front_door
+  3: left_rear_door
+  4: right_front_door
+  5: right_rear_door
+  6: bonnet
+  7: roof
+  8: windshield
+  9: rear_windshield
+  10: left_mirror
+  11: right_mirror
+  12: front_left_wheel
+  13: front_right_wheel
+  14: rear_left_wheel
+  15: rear_right_wheel

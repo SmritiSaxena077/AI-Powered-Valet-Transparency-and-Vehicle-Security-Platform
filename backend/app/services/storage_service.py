@@ -1,6 +1,7 @@
 import os
+import tempfile
 from pathlib import Path
-from typing import Tuple
+from typing import Optional, Tuple
 import requests
 
 from app.core.config import settings
@@ -45,3 +46,40 @@ class StorageService:
             print(f"[STORAGE] Supabase upload warning (using local path fallback): {exc}")
 
         return static_path, "local"
+
+    @staticmethod
+    def ensure_local_image_path(stored_path_or_url: str) -> Optional[str]:
+        """
+        Resolves an uploaded image reference (local static path or Supabase Storage URL)
+        to a readable local file path for OpenCV inspection/comparison.
+        """
+        if not stored_path_or_url:
+            return None
+        raw = str(stored_path_or_url).strip()
+        if not raw.startswith("http://") and not raw.startswith("https://"):
+            rel = Path(raw.lstrip("/"))
+            if rel.exists():
+                return str(rel)
+            filename = rel.name
+            candidate = Path(settings.UPLOAD_DIR) / filename
+            if candidate.exists():
+                return str(candidate)
+            return None
+
+        # Check local UPLOAD_DIR cache first by filename
+        filename = Path(raw.split("?")[0]).name
+        local_candidate = Path(settings.UPLOAD_DIR) / filename
+        if local_candidate.exists():
+            return str(local_candidate)
+
+        try:
+            resp = requests.get(raw, timeout=15)
+            if 200 <= resp.status_code < 300:
+                cache_dir = Path(tempfile.gettempdir()) / "ai_valet_img_cache"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cached = cache_dir / filename
+                cached.write_bytes(resp.content)
+                return str(cached)
+        except Exception as exc:
+            print(f"[STORAGE] Unable to fetch remote photo {raw}: {exc}")
+        return None
